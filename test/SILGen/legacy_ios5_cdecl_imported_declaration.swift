@@ -3,10 +3,10 @@
 // RUN: %target-swift-emit-silgen -module-name main -import-objc-header %t/header.h %t/main.swift | %FileCheck %s
 // RUN: %target-swift-emit-ir -module-name main -import-objc-header %t/header.h %t/main.swift -o /dev/null
 //
-// A C function declared in a header and defined here with @_cdecl. Written with
-// other types than the header's (as BOOL is on arm64), a call through the
-// imported declaration must reference the definition; stock Swift 5.10 crashed.
-// With the same types nothing may differ from stock: a plain function_ref.
+// A C function declared in a header and defined here with @_cdecl. A call through the imported declaration must
+// reference the definition, also when its Swift types differ from the header's (as BOOL's do on arm64), and wherever
+// the definition stands: stock Swift 5.10 crashes in SILGen or IRGen when the types differ, and also when they are
+// the same but the call comes first.
 
 // CHECK-LABEL: sil [ossa] @$s4main6calleryyF
 // CHECK: [[DIFFERENT:%.*]] = function_ref @legacy_different : $@convention(c) (UInt32) -> UInt32
@@ -22,6 +22,10 @@ public func caller() {
 }
 @_cdecl("legacy_different") public func different(_ x: UInt32) -> UInt32 { x }
 @_cdecl("legacy_same") public func same(_ x: Int32) -> Int32 { x }
+public func laterCaller() {
+  _ = legacy_different(2)
+  _ = legacy_same(2)
+}
 //--- header.h
 int legacy_different(int x);
 int legacy_same(int x);
