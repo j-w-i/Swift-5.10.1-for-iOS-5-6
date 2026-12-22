@@ -1,0 +1,27 @@
+// RUN: %empty-directory(%t)
+// RUN: split-file %s %t
+// RUN: %target-swift-emit-silgen -module-name main -import-objc-header %t/header.h %t/main.swift | %FileCheck %s
+// RUN: %target-swift-emit-ir -module-name main -import-objc-header %t/header.h %t/main.swift -o /dev/null
+//
+// A C function declared in a header and defined here with @_cdecl. Written with
+// other types than the header's (as BOOL is on arm64), a call through the
+// imported declaration must reference the definition; stock Swift 5.10 crashed.
+// With the same types nothing may differ from stock: a plain function_ref.
+
+// CHECK-LABEL: sil [ossa] @$s4main6calleryyF
+// CHECK: [[DIFFERENT:%.*]] = function_ref @legacy_different : $@convention(c) (UInt32) -> UInt32
+// CHECK: unchecked_bitwise_cast [[DIFFERENT]] : $@convention(c) (UInt32) -> UInt32 to $@convention(c) (Int32) -> Int32
+// CHECK: [[SAME:%.*]] = function_ref @legacy_same : $@convention(c) (Int32) -> Int32
+// CHECK-NOT: unchecked_bitwise_cast [[SAME]]
+// CHECK: } // end sil function '$s4main6calleryyF'
+
+//--- main.swift
+public func caller() {
+  _ = legacy_different(1)
+  _ = legacy_same(1)
+}
+@_cdecl("legacy_different") public func different(_ x: UInt32) -> UInt32 { x }
+@_cdecl("legacy_same") public func same(_ x: Int32) -> Int32 { x }
+//--- header.h
+int legacy_different(int x);
+int legacy_same(int x);

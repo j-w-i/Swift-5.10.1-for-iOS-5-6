@@ -43,6 +43,7 @@ allowed = {
         **{name + "Anchor": 9 for name in ("leading", "trailing", "top", "bottom", "left", "right", "width", "height", "centerX", "centerY")},
     },
     "UIScrollView": {"refreshControl": 10, "setRefreshControl": 10},
+    "UITableViewController": {"refreshControl": 6, "setRefreshControl": 6},
 }
 denied = {
     "UIView": {"systemLayoutSizeFittingSize": 6, "setNeedsUpdateConstraints": 6, "readableContentGuide": 9,
@@ -51,11 +52,13 @@ denied = {
     "UIScrollView": {"contentLayoutGuide": 11, "frameLayoutGuide": 11},
     "UIFont": {"excludedFontAPI": 6}, "UIButton": {"excludedButtonAPI": 6},
 }
-# No member-level native availability here: these would otherwise leak through
-# the lowered enclosing class/protocol. The compiler must add an explicit denial.
-capability_denials = {
+# Members without native availability of their own follow the lowered class.
+inherited = {
     "NSCollectionLayoutEnvironment": ["traitCollection"],
     "NSCollectionLayoutSection": ["visibleItemsInvalidationHandler", "setVisibleItemsInvalidationHandler"],
+}
+# The same, but not implemented: the compiler must add an explicit denial.
+capability_denials = {
     "NSCollectionLayoutGroup": ["visualDescription"],
 }
 
@@ -66,7 +69,7 @@ def method(selector, version=None):
     # requiring Swift.Int/Float/Void definitions in a -parse-stdlib compilation.
     return '- (SDKObject * _Nonnull)%s%s __attribute__((swift_name("probe_%s()")));\n' % (selector, availability, selector)
 
-for owner in ("UIView", "UIScrollView", "UIFont", "UIButton"):
+for owner in ("UIView", "UIScrollView", "UITableViewController", "UIFont", "UIButton"):
     text = "@interface %s : SDKObject\n" % owner
     for table in (allowed, denied):
         for selector, version in table.get(owner, {}).items():
@@ -79,14 +82,14 @@ for name, (version, filename, parent) in classes.items():
     if name == "NSLayoutConstraint":
         text += method("priority", 6)
         text += '+ (SDKObject * _Nonnull)constraintsWithVisualFormat:(SDKObject * _Nonnull)x options:(SDKObject * _Nonnull)o metrics:(SDKObject * _Nonnull)m views:(SDKObject * _Nonnull)v AV(6) __attribute__((swift_name("visualFormat(_:options:metrics:views:)")));\n'
-    for selector in capability_denials.get(name, []):
+    for selector in inherited.get(name, []) + capability_denials.get(name, []):
         text += method(selector)
     text += "@end\n"
     files[filename] = files.get(filename, "") + text
 for protocol in ("NSCollectionLayoutContainer", "NSCollectionLayoutEnvironment", "NSCollectionLayoutVisibleItem"):
     text = "AV(13) @protocol %s\n" % protocol
     text += method("familyBaseline")
-    for selector in capability_denials.get(protocol, []):
+    for selector in inherited.get(protocol, []):
         text += method(selector)
     files["UICollectionViewCompositionalLayout.h"] += text + "@end\n"
 # Explicitly excluded effects stay native, even with the backport mode enabled.
@@ -94,7 +97,7 @@ files["UIVisualEffectView.h"] = "".join("AV(8) @interface %s : SDKObject @end\n"
 files["UIGeometry.h"] = 'typedef struct NSDirectionalEdgeInsets {} NSDirectionalEdgeInsets AV(11);\nextern const NSDirectionalEdgeInsets NSDirectionalEdgeInsetsZero AV(11);\nstatic inline SDKObject * _Nonnull directionalZeroAddress(void) { return (__bridge SDKObject *)(void *)&NSDirectionalEdgeInsetsZero; }\n'
 preamble = '#pragma once\n#define AV(v) __attribute__((availability(ios,introduced=v)))\n__attribute__((objc_root_class)) @interface SDKObject @end\n'
 # UIView must precede UIStackView, and base layout/item classes their subclasses.
-order = ["UIView.h", "UIScrollView.h", "UIFont.h", "UIButton.h", "UICollectionView.h"]
+order = ["UIView.h", "UIScrollView.h", "UITableViewController.h", "UIFont.h", "UIButton.h", "UICollectionView.h"]
 order += [name for name in files if name not in order]
 headers.joinpath("UIKit.h").write_text(preamble + "".join('#import <UIKit/%s>\n' % name for name in order))
 for filename, text in files.items():
@@ -168,6 +171,9 @@ for owner, members in capability_denials.items():
 for name in ("UIVisualEffectView", "UIVisualEffect", "UIBlurEffect", "UIVibrancyEffect"):
     check("excluded_" + name, refs([name]), 5, True, errors=["only available in iOS 8"])
 check("native_withheld_members", calls([(owner, member) for owner, members in denied.items() for member in members]), 13)
+for version, legacy in ((5, True), (13, False)):
+    check("inherited_members%d" % version, calls([(owner, member) for owner, members in inherited.items() for member in members]), version, legacy)
+check("inherited_members_denied", calls([(owner, member) for owner, members in inherited.items() for member in members]), 5, errors=["only available in iOS 13"])
 check("native_capability_members", calls([(owner, member) for owner, members in capability_denials.items() for member in members]), 13)
 check("native_effects", refs(["UIVisualEffectView", "UIVisualEffect", "UIBlurEffect", "UIVibrancyEffect"]), 8)
 check("clang_target6", refs(["UILayoutGuide"]), 5, True, errors=["only available in iOS 9"], extra=["-clang-target", "armv7-apple-ios6.0"])
@@ -190,16 +196,16 @@ facades.update({name: "IBP" + name for name, (intro, _, _) in classes.items() if
 protocols = ("NSCollectionLayoutContainer", "NSCollectionLayoutEnvironment", "NSCollectionLayoutVisibleItem")
 ir_source = "import UIKit\n" + "".join("class Probe_%s: UIKit.%s {}\n" % (name, name) for name in facades)
 ir_source += "public func zeroAddress() -> UIKit.SDKObject { UIKit.directionalZeroAddress() }\n"
-def conformances(native):
-    return "".join("class Conformance_%s: UIKit.SDKObject, UIKit.%s {\nfunc probe_familyBaseline() -> UIKit.SDKObject { self }\n%s\n}\n" % (name, name, "func probe_traitCollection() -> UIKit.SDKObject { self }" if native and name == "NSCollectionLayoutEnvironment" else "") for name in protocols)
-ir = check("linkage", ir_source + conformances(False), 5, True, emit_ir=True)
+def conformances():
+    return "".join("class Conformance_%s: UIKit.SDKObject, UIKit.%s {\nfunc probe_familyBaseline() -> UIKit.SDKObject { self }\n%s\n}\n" % (name, name, "func probe_traitCollection() -> UIKit.SDKObject { self }" if name == "NSCollectionLayoutEnvironment" else "") for name in protocols)
+ir = check("linkage", ir_source + conformances(), 5, True, emit_ir=True)
 for runtime in facades.values():
     assert "OBJC_CLASS_$_" + runtime in ir, runtime
     assert "OBJC_METACLASS_$_" + runtime in ir, runtime
 for protocol in protocols:
     assert 'c"IBP' + protocol + '\\00"' in ir, protocol
 assert "_IBPNSDirectionalEdgeInsetsZero" in ir
-native_ir = check("native_linkage", ir_source + conformances(True), 13, emit_ir=True)
+native_ir = check("native_linkage", ir_source + conformances(), 13, emit_ir=True)
 for public in facades:
     assert "OBJC_CLASS_$_" + public in native_ir, public
 for runtime in facades.values():

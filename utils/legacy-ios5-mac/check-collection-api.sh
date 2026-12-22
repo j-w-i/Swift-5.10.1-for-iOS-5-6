@@ -45,6 +45,9 @@ public final class CompilerCollectionSource: NSObject, UICollectionViewDataSourc
     view.register(UICollectionReusableView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader, withReuseIdentifier: "header")
     let _: [UICollectionViewCell] = view.visibleCells
     view.scrollToItem(at: IndexPath(item: 0, section: 0), at: .centeredHorizontally, animated: false)
+    view.setCollectionViewLayout(UICollectionViewFlowLayout(), animated: false, completion: nil)
+    _ = view.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 0))
+    _ = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: 0, section: 0)).bounds
     return view
 }
 SWIFT

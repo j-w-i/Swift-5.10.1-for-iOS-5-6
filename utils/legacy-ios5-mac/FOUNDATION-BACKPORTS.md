@@ -31,29 +31,28 @@ with availability warnings treated as errors.
 
 | Family | Exposed implementation |
 |---|---|
-| URL components/query items | Original iOS 7/8 factories, decoded/encoded components, relative/base construction, query items, copying/bridging |
-| ISO8601DateFormatter | Internet/full calendar date/time layouts, separators, time zone, millisecond fraction option; cached formatter |
+| URL components/query items | Original iOS 7/8 factories, decoded/encoded components, component ranges (iOS 9), relative/base construction, query items and percent-encoded query items (iOS 11), Unicode host names (converted to punycode), copying/bridging |
+| ISO8601DateFormatter | Every option combination, including ISO week dates, ordinal dates and millisecond fractions; implemented without ICU, so results do not depend on the iOS version |
 | Timer | iOS 10 scheduled/unscheduled block factories and fire-date initializer |
 | Calendar | Same-day, today, yesterday and tomorrow predicates using calendar day intervals/arithmetic |
 | String/CharacterSet | Percent encoding/decoding and six URL allowed-character sets using the actual Foundation types |
 | Object subscripting | iOS 6 `-objectAtIndexedSubscript:` / `-setObject:atIndexedSubscript:` (NSArray, NSMutableArray, NSOrderedSet, NSMutableOrderedSet) and `-objectForKeyedSubscript:` / `-setObject:forKeyedSubscript:` (NSDictionary, NSMutableDictionary), installed when absent. Covers Objective-C `a[i]`/`d[k]` (the toolchain does not link ARCLite) and Swift's NSArray/NSMutableArray/NSOrderedSet subscripts, which the importer lowers to iOS 5. `d[k] = nil` removes the key, as current Foundation does |
 | Class lookup speed | Not an API: on iOS 5-7 a name cache sits in front of every image's `objc_lookUpClass` lazy pointer, in front of ARCLite's Swift-name wrapper when an ARC Objective-C target links it. iOS 5.1.1 Foundation looks a class up on every `NSString` comparison (about 690 ns, plus about 350 ns through ARCLite on an iPod touch 3G). Only non-nil results for classes loaded from an image are cached; installed from the main queue after launch |
 | Data base64 | Existing upstream-derived legacy decoder/encoder and native options, now available through implemented Swift methods |
-| URLSession | Foreground default-configuration data, in-memory upload and download tasks, ordered delegate/completion queue, task registry, cancellation and invalidation |
+| URLSession | Foreground default and ephemeral configurations; data, upload (from memory or a file) and download tasks; ordered delegate/completion queue; redirect, authentication, response and cache decisions by the delegate; resource timeout; task registry, suspension, cancellation and invalidation |
 
-Unsupported members remain unavailable: background and ephemeral sessions,
-WebSocket and stream tasks, resume-data operations, transport suspension,
-per-session protocol classes, advanced authentication/redirect callbacks, metrics,
-modern URL range/IDNA helpers and ISO week-date layouts. The package's Dispatch
-lookalikes are not Foundation APIs and are not added; the actual Dispatch overlay
-remains authoritative.
+Unsupported members remain unavailable: background sessions, WebSocket and stream
+tasks, resume-data operations, turning a data task into a download, per-session
+protocol classes, priority and metrics. Suspending a task on the legacy transport
+holds back delivery; the connection keeps loading. The package's Dispatch lookalikes
+are not Foundation APIs and are not added; the actual Dispatch overlay remains
+authoritative.
 
 This is **not** a claim that all modern Foundation behavior or performance is
 identical on iOS 5. The OS supplies the legacy NSURLConnection/TLS implementation;
-backporting API spelling cannot modernize its network security stack. Unicode
-host IDNA depends on the old NSURL implementation; ASCII/punycode is the supported
-portable path. Raw dynamic lookup and subclass identity can differ from Apple's
-private class clusters. See the runtime-specific qualification notes for precise
+backporting API spelling cannot modernize its network security stack. NSURL
+itself still accepts only ASCII/punycode hosts; URLComponents converts Unicode ones.
+Raw dynamic lookup and subclass identity can differ from Apple's private class clusters. See the runtime-specific qualification notes for precise
 limits and reproducible tests.
 
 ## Build and qualification

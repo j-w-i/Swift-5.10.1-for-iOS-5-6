@@ -150,18 +150,23 @@ SILGenFunction::emitGlobalFunctionRef(SILLocation loc, SILDeclRef constant,
   // arm64, while the @_cdecl function is written with ObjCBool. Both lower to
   // one SIL function (Swift 6 separates them with [asmname]); referencing the
   // imported declaration found the definition with the other type and crashed
-  // SILGen or IRGen. Reference the definition, emitting it first so its own
-  // type wins, and call it through the imported signature as checked by Sema.
+  // SILGen or IRGen. When the types differ, reference the definition, emitting
+  // it first so its own type wins, and call it through the imported signature
+  // as checked by Sema.
   if (auto *definition = SGM.getCDeclDefinitionOfImportedFunction(constant)) {
     auto thunk = SILDeclRef(definition).asForeign();
-    if (!SGM.hasFunction(thunk))
-      SGM.emitNativeToForeignThunk(thunk);
-    SILValue ref = B.createFunctionRefFor(loc, SGM.getFunction(thunk, NotForDefinition));
-    auto expected = SGM.Types.getLoweredType(constantInfo.SILFnType,
-                                             B.getTypeExpansionContext());
-    if (ref->getType() != expected)
-      ref = B.createUncheckedBitwiseCast(loc, ref, expected);
-    return ref;
+    if (getConstantInfo(getTypeExpansionContext(), thunk).SILFnType !=
+        constantInfo.SILFnType) {
+      if (!SGM.hasFunction(thunk))
+        SGM.emitNativeToForeignThunk(thunk);
+      SILValue ref =
+          B.createFunctionRefFor(loc, SGM.getFunction(thunk, NotForDefinition));
+      auto expected = SGM.Types.getLoweredType(constantInfo.SILFnType,
+                                               B.getTypeExpansionContext());
+      if (ref->getType() != expected)
+        ref = B.createUncheckedBitwiseCast(loc, ref, expected);
+      return ref;
+    }
   }
 
   auto f = SGM.getFunction(constant, NotForDefinition);

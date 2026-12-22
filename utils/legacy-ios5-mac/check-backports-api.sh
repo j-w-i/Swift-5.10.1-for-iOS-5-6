@@ -62,14 +62,17 @@ public final class BackportsController: UIViewController {
         let scroll = UIScrollView()
         scroll.refreshControl = UIRefreshControl()
 
-        let layout = UICollectionViewCompositionalLayout { _, _ in
+        let layout = UICollectionViewCompositionalLayout { _, environment in
+            _ = environment.traitCollection.horizontalSizeClass
             let item = NSCollectionLayoutItem(layoutSize: NSCollectionLayoutSize(
                 widthDimension: .fractionalWidth(1), heightDimension: .absolute(44)))
             let group = NSCollectionLayoutGroup.horizontal(
                 layoutSize: NSCollectionLayoutSize(
                     widthDimension: .fractionalWidth(1), heightDimension: .absolute(44)),
                 subitem: item, count: 1)
-            return NSCollectionLayoutSection(group: group)
+            let section = NSCollectionLayoutSection(group: group)
+            section.visibleItemsInvalidationHandler = { items, _, _ in items.forEach { $0.alpha = 1 } }
+            return section
         }
         _ = UICollectionViewCompositionalLayoutConfiguration()
         _ = UICollectionView(frame: .zero, collectionViewLayout: layout)
@@ -96,6 +99,11 @@ func matrix(_ v: UIView, _ w: UIView) {
     c.isActive = true
     NSLayoutConstraint.activate([c]); NSLayoutConstraint.deactivate([c])
     _ = v.layoutMargins
+    UITableViewController().refreshControl = UIRefreshControl()
+    let traits = UITraitCollection.current
+    _ = traits.hasDifferentColorAppearance(comparedTo: nil)
+    traits.performAsCurrent { }
+    UIActivityViewController(activityItems: [], applicationActivities: nil).completionHandler = { _, _ in }
     let stack = UIStackView(arrangedSubviews: [v]); stack.axis = .vertical
     let guide = UILayoutGuide(); v.addLayoutGuide(guide)
     _ = guide.leadingAnchor.constraint(equalTo: v.leadingAnchor)

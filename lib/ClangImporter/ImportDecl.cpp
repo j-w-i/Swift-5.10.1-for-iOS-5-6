@@ -308,13 +308,10 @@ static unsigned legacyUIKitDeclarationCeiling(const clang::Decl *decl) {
           member == "setActivityItemsConfigurationSource")))
       return 15;   // iOS 15 additions the scene runtime implements
     if (owner == "UITraitCollection") {
-      // Everything except the dynamic-appearance / image-configuration / current-collection
-      // categories, which the runtime does not implement.
+      // Everything except image configuration and the iOS 17 builder forms, which the runtime
+      // does not implement.
       if (llvm::StringSwitch<bool>(member)
-              .Cases("currentTraitCollection", "setCurrentTraitCollection", "performAsCurrentTraitCollection", true)
-              .Cases("hasDifferentColorAppearanceComparedToTraitCollection", "imageConfiguration", true)
-              .Cases("traitCollectionWithTraits", "traitCollectionByModifyingTraits", true)
-              .Case("traitCollectionWithActiveAppearance", false)
+              .Cases("imageConfiguration", "traitCollectionWithTraits", "traitCollectionByModifyingTraits", true)
               .Default(false))
         return 0;
       return 13;
@@ -346,8 +343,9 @@ static unsigned legacyUIKitDeclarationCeiling(const clang::Decl *decl) {
     }
     if (owner == "UIActivityViewController")
       return llvm::StringSwitch<unsigned>(member)
-          .Case("initWithActivityItems", 6)
-          .Case("activityItems", 6).Default(0);
+          .Cases("initWithActivityItems", "activityItems", 6)
+          .Cases("completionHandler", "setCompletionHandler", 6)
+          .Cases("excludedActivityTypes", "setExcludedActivityTypes", 6).Default(0);
     if (owner == "NSTextAttachment")
       return llvm::StringSwitch<unsigned>(member)
           .Cases("image", "setImage", "bounds", "setBounds", 7)
@@ -363,10 +361,11 @@ static unsigned legacyUIKitDeclarationCeiling(const clang::Decl *decl) {
       // Implemented for the legacy runtime by the UIKit backports: measured with
       // CoreText using the same attribute-name strings UIKit exports.
       return member == "sizeWithAttributes" ? 7 : 0;
-    // iOS 7 affine convenience property: PST implements it and the Apple route
+    // iOS 7 affine transform and bounds: PST implements them and the Apple route
     // adds absent-only accessors on iOS 6.
     if (owner == "UICollectionViewLayoutAttributes" &&
-        (member == "transform" || member == "setTransform"))
+        (member == "transform" || member == "setTransform" ||
+         member == "bounds" || member == "setBounds"))
       return 7;
     // Self-sizing cells: iOS 8 estimate and preferred attributes; iOS 10 automatic size constant.
     if ((owner == "UICollectionViewFlowLayout" &&
@@ -377,8 +376,14 @@ static unsigned legacyUIKitDeclarationCeiling(const clang::Decl *decl) {
       // iOS 9 supplementary-view accessors, implemented by PSTCollectionView and added to Apple's
       // class by UICCollectionViewDisplay.m below the OS that ships them.
       if (member == "visibleSupplementaryViewsOfKind" ||
-          member == "indexPathsForVisibleSupplementaryElementsOfKind")
+          member == "indexPathsForVisibleSupplementaryElementsOfKind" ||
+          member == "supplementaryViewForElementKind")
         return 9;
+      if (member == "setCollectionViewLayout")
+        if (auto method = dyn_cast<clang::ObjCMethodDecl>(decl))
+          if (method->getSelector().getAsString() ==
+              "setCollectionViewLayout:animated:completion:")
+            return 7;
       if (member == "prefetchDataSource" || member == "setPrefetchDataSource" ||
           member == "prefetchingEnabled" || member == "setPrefetchingEnabled" ||
           member == "isPrefetchingEnabled")
@@ -394,6 +399,10 @@ static unsigned legacyUIKitDeclarationCeiling(const clang::Decl *decl) {
           return 8;
       }
     }
+    if (owner == "UICollectionViewController" && member == "collectionViewLayout")
+      return 7;
+    if (owner == "UITableViewController")
+      return member == "refreshControl" || member == "setRefreshControl" ? 6 : 0;
     if (owner == "UIScrollView")
       // The backport API predates Apple's native iOS 10 property. Do not also
       // expose iOS 11 contentLayoutGuide/frameLayoutGuide (unsupported geometry).
@@ -447,8 +456,15 @@ static unsigned legacyFoundationFamilyCeiling(StringRef name) {
       .Case("NSURLSessionTaskState", 7)
       .Cases("NSURLSessionTaskStateRunning", "NSURLSessionTaskStateSuspended", 7)
       .Cases("NSURLSessionTaskStateCanceling", "NSURLSessionTaskStateCompleted", 7)
+      // NSURLSessionResponseBecomeDownload/BecomeStream stay native: not implemented.
+      .Cases("NSURLSessionResponseDisposition", "NSURLSessionResponseCancel", "NSURLSessionResponseAllow", 7)
+      .Cases("NSURLSessionAuthChallengeDisposition", "NSURLSessionAuthChallengeUseCredential", 7)
+      .Cases("NSURLSessionAuthChallengePerformDefaultHandling",
+             "NSURLSessionAuthChallengeCancelAuthenticationChallenge",
+             "NSURLSessionAuthChallengeRejectProtectionSpace", 7)
       .Cases("NSISO8601DateFormatWithYear", "NSISO8601DateFormatWithMonth", 10)
       .Cases("NSISO8601DateFormatWithDay", "NSISO8601DateFormatWithTime", 10)
+      .Case("NSISO8601DateFormatWithWeekOfYear", 10)
       .Cases("NSISO8601DateFormatWithTimeZone", "NSISO8601DateFormatWithSpaceBetweenDateAndTime", 10)
       .Cases("NSISO8601DateFormatWithDashSeparatorInDate", "NSISO8601DateFormatWithColonSeparatorInTime", 10)
       .Cases("NSISO8601DateFormatWithColonSeparatorInTimeZone", "NSISO8601DateFormatWithFullDate", 10)
@@ -504,6 +520,12 @@ static unsigned legacyFoundationDeclarationCeiling(const clang::Decl *decl) {
                     "percentEncodedPath", "percentEncodedQuery",
                     "percentEncodedFragment", "queryItems", "string", "URL"}))
         return 8;
+      if (property({"rangeOfScheme", "rangeOfUser", "rangeOfPassword",
+                    "rangeOfHost", "rangeOfPort", "rangeOfPath", "rangeOfQuery",
+                    "rangeOfFragment"}))
+        return 9;
+      if (property({"percentEncodedQueryItems"}))
+        return 11;
       return llvm::StringSwitch<unsigned>(member)
           .Cases("init", "initWithString:", "componentsWithString:", 8)
           .Cases("initWithURL:resolvingAgainstBaseURL:",
@@ -563,10 +585,12 @@ static unsigned legacyFoundationDeclarationCeiling(const clang::Decl *decl) {
           .Default(0);
     if (owner == "NSURLSessionConfiguration") {
       if (property({"requestCachePolicy", "timeoutIntervalForRequest",
+                    "timeoutIntervalForResource",
                     "HTTPAdditionalHeaders", "HTTPShouldSetCookies",
                     "HTTPShouldUsePipelining"})) return 7;
       return llvm::StringSwitch<unsigned>(member)
-          .Cases("defaultSessionConfiguration", "copyWithZone:", 7).Default(0);
+          .Cases("defaultSessionConfiguration", "ephemeralSessionConfiguration",
+                 "copyWithZone:", 7).Default(0);
     }
     if (owner == "NSURLSession") {
       if (property({"sessionDescription"}) || member == "configuration" ||
@@ -583,7 +607,10 @@ static unsigned legacyFoundationDeclarationCeiling(const clang::Decl *decl) {
           .Cases("downloadTaskWithRequest:completionHandler:",
                  "downloadTaskWithURL:completionHandler:", 7)
           .Cases("uploadTaskWithRequest:fromData:",
-                 "uploadTaskWithRequest:fromData:completionHandler:", 7).Default(0);
+                 "uploadTaskWithRequest:fromData:completionHandler:", 7)
+          .Cases("uploadTaskWithRequest:fromFile:",
+                 "uploadTaskWithRequest:fromFile:completionHandler:", 7)
+          .Case("getAllTasksWithCompletionHandler:", 9).Default(0);
     }
     if (owner == "NSURLSessionTask") {
       if (property({"taskDescription"})) return 7;
@@ -592,17 +619,25 @@ static unsigned legacyFoundationDeclarationCeiling(const clang::Decl *decl) {
           .Cases("response", "error", "countOfBytesReceived", 7)
           .Cases("countOfBytesExpectedToReceive", "countOfBytesSent",
                  "countOfBytesExpectedToSend", 7)
-          .Cases("resume", "cancel", 7).Default(0);
+          .Cases("resume", "suspend", "cancel", 7).Default(0);
     }
     if (owner == "NSURLSessionDelegate")
-      return member == "URLSession:didBecomeInvalidWithError:" ? 7 : 0;
+      return member == "URLSession:didBecomeInvalidWithError:" ||
+                     member == "URLSession:didReceiveChallenge:completionHandler:"
+                 ? 7 : 0;
     if (owner == "NSURLSessionTaskDelegate")
       return llvm::StringSwitch<unsigned>(member)
           .Cases("URLSession:task:didCompleteWithError:",
                  "URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:", 7)
+          .Cases("URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:",
+                 "URLSession:task:didReceiveChallenge:completionHandler:", 7)
           .Default(0);
     if (owner == "NSURLSessionDataDelegate")
-      return member == "URLSession:dataTask:didReceiveData:" ? 7 : 0;
+      return llvm::StringSwitch<unsigned>(member)
+          .Cases("URLSession:dataTask:didReceiveData:",
+                 "URLSession:dataTask:didReceiveResponse:completionHandler:",
+                 "URLSession:dataTask:willCacheResponse:completionHandler:", 7)
+          .Default(0);
     if (owner == "NSURLSessionDownloadDelegate")
       return llvm::StringSwitch<unsigned>(member)
           .Cases("URLSession:downloadTask:didFinishDownloadingToURL:",
@@ -636,6 +671,33 @@ static bool isUnsupportedLegacyFoundationMember(const clang::Decl *decl) {
   return true;
 }
 
+/// The iOS version of a UIKit declaration that the SDK annotates only through
+/// its enclosing type, when the backport lowers that type but does not serve
+/// this declaration; otherwise 0.
+static unsigned legacyUIKitUnannotatedIntroduction(const clang::Decl *decl) {
+  // NSTextAlignment is usable at iOS 5 (it is UITextAlignment's values), but its
+  // two iOS 6 values are not.
+  if (auto constant = dyn_cast<clang::EnumConstantDecl>(decl))
+    return constant->getName() == "NSTextAlignmentJustified" ||
+                   constant->getName() == "NSTextAlignmentNatural"
+               ? 6 : 0;
+  // The NSTextContainer backport is a model object that only holds a size.
+  StringRef member;
+  if (auto method = dyn_cast<clang::ObjCMethodDecl>(decl))
+    member = method->getSelector().getNameForSlot(0);
+  else if (auto property = dyn_cast<clang::ObjCPropertyDecl>(decl))
+    member = property->getName();
+  auto owner = dyn_cast<clang::ObjCInterfaceDecl>(decl->getDeclContext());
+  if (!owner || owner->getName() != "NSTextContainer")
+    return 0;
+  return llvm::StringSwitch<unsigned>(member)
+      .Cases("layoutManager", "setLayoutManager", 7)
+      .Cases("lineFragmentPadding", "setLineFragmentPadding", 7)
+      .Cases("widthTracksTextView", "setWidthTracksTextView", 7)
+      .Cases("heightTracksTextView", "setHeightTracksTextView", 7)
+      .Default(0);
+}
+
 static bool isUnsupportedLegacyLayoutMember(const clang::Decl *decl) {
   StringRef member;
   if (auto method = dyn_cast<clang::ObjCMethodDecl>(decl))
@@ -649,13 +711,10 @@ static bool isUnsupportedLegacyLayoutMember(const clang::Decl *decl) {
   auto owner = dyn_cast<clang::NamedDecl>(dc);
   if (!owner || !owner->getIdentifier()) return false;
   auto name = owner->getName();
-  // The SDK often inherits availability only from the enclosing type. These
-  // three operations must be explicitly unavailable after that type is lowered:
-  // no trait implementation, no callback delivery, and a stub description.
-  return (name == "NSCollectionLayoutEnvironment" && member == "traitCollection") ||
-      (name == "NSCollectionLayoutSection" &&
-       (member == "visibleItemsInvalidationHandler" || member == "setVisibleItemsInvalidationHandler")) ||
-      (name == "NSCollectionLayoutGroup" && member == "visualDescription");
+  // The SDK often inherits availability only from the enclosing type, so a
+  // member without an implementation must be made unavailable explicitly once
+  // that type is lowered. The description is a stub: UIKit's format is private.
+  return name == "NSCollectionLayoutGroup" && member == "visualDescription";
 }
 
 static FuncDecl *
@@ -5387,6 +5446,17 @@ namespace {
       VD->getAttrs().add(attr);
     }
 
+    /// The @objc name an imported protocol gets, which protocol IRGen uses
+    /// (unlike class references, which can consult their Clang interface). The
+    /// legacy backports rename UIKit's protocols with objc_runtime_name, so
+    /// there conformances and casts need the runtime name.
+    Identifier importProtocolObjCName(const clang::ObjCProtocolDecl *decl) {
+      if (Impl.SwiftContext.LangOpts.LegacyIOS5Backports)
+        return Impl.SwiftContext.getIdentifier(
+            decl->getObjCRuntimeNameAsString());
+      return Impl.importIdentifier(decl->getIdentifier());
+    }
+
     Decl *VisitObjCProtocolDecl(const clang::ObjCProtocolDecl *decl) {
       ImportedName importedName;
       llvm::Optional<ImportedName> correctSwiftName;
@@ -5433,8 +5503,7 @@ namespace {
 
             Impl.ImportedDecls[{decl->getCanonicalDecl(), getVersion()}] = result;
             result->setAddedImplicitInitializers(); // suppress all initializers
-            addObjCAttribute(result, Impl.SwiftContext.getIdentifier(
-                                        decl->getObjCRuntimeNameAsString()));
+            addObjCAttribute(result, importProtocolObjCName(decl));
             result->setImplicit();
             auto attr = AvailableAttr::createPlatformAgnostic(
                 Impl.SwiftContext,
@@ -5471,11 +5540,7 @@ namespace {
           ArrayRef<PrimaryAssociatedTypeName>(), llvm::None,
           /*TrailingWhere=*/nullptr);
 
-      // Protocol IRGen uses the imported @objc name (unlike class references,
-      // which can consult their Clang interface). Preserve objc_runtime_name
-      // so conformances and casts use the actual runtime protocol identity.
-      addObjCAttribute(result, Impl.SwiftContext.getIdentifier(
-                                  decl->getObjCRuntimeNameAsString()));
+      addObjCAttribute(result, importProtocolObjCName(decl));
 
       if (declaredNative)
         markMissingSwiftDecl(result);
@@ -8579,8 +8644,7 @@ void ClangImporter::Implementation::importAttributes(
   bool legacyFoundationDecl = isLegacyFoundationDeclaration(C, ClangDecl);
   if (legacyFoundationDecl &&
       (isUnsupportedLegacyFoundationMember(ClangDecl) ||
-       (isAsync && legacyFoundationDeclarationCeiling(ClangDecl)) ||
-       ClangDecl->getNameAsString() == "NSISO8601DateFormatWithWeekOfYear")) {
+       (isAsync && legacyFoundationDeclarationCeiling(ClangDecl)))) {
     MappedDecl->getAttrs().add(AvailableAttr::createPlatformAgnostic(
         C, "not implemented by the legacy iOS 5 Foundation runtime"));
     AnyUnavailable = true;
@@ -8815,20 +8879,17 @@ void ClangImporter::Implementation::importAttributes(
     // importSwiftAttrAttributes(). Other attributes are ignored.
   }
 
-  // NSTextAlignment is usable at iOS 5 (it is UITextAlignment's values), but its
-  // two iOS 6 values are not, and their constants carry no availability of
-  // their own.
-  if (legacyUIKitDecl && legacyDeploymentMajor(C) < 6)
-    if (auto constant = dyn_cast<clang::EnumConstantDecl>(ClangDecl))
-      if (constant->getName() == "NSTextAlignmentJustified" ||
-          constant->getName() == "NSTextAlignmentNatural")
-        MappedDecl->getAttrs().add(new (C) AvailableAttr(
-            SourceLoc(), SourceRange(), PlatformKind::iOS, /*Message=*/"",
-            /*Rename=*/"", /*RenameDecl=*/nullptr, llvm::VersionTuple(6, 0),
-            SourceRange(), llvm::VersionTuple(), SourceRange(),
-            llvm::VersionTuple(), SourceRange(),
-            PlatformAgnosticAvailabilityKind::None, /*Implicit=*/false,
-            /*SPI=*/false));
+  if (legacyUIKitDecl) {
+    unsigned introduced = legacyUIKitUnannotatedIntroduction(ClangDecl);
+    if (legacyDeploymentMajor(C) < introduced)
+      MappedDecl->getAttrs().add(new (C) AvailableAttr(
+          SourceLoc(), SourceRange(), PlatformKind::iOS, /*Message=*/"",
+          /*Rename=*/"", /*RenameDecl=*/nullptr,
+          llvm::VersionTuple(introduced, 0), SourceRange(),
+          llvm::VersionTuple(), SourceRange(), llvm::VersionTuple(),
+          SourceRange(), PlatformAgnosticAvailabilityKind::None,
+          /*Implicit=*/false, /*SPI=*/false));
+  }
 
   if (auto method = dyn_cast<clang::ObjCMethodDecl>(ClangDecl)) {
     if (method->isDirectMethod() && !AnyUnavailable) {

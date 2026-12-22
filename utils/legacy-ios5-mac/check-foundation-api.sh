@@ -36,9 +36,13 @@ public func foundationClient() {
     c.queryItems = [URLQueryItem(name: "x", value: "y")]
     _ = c.query
     _ = c.percentEncodedQuery
+    c.percentEncodedQueryItems = c.percentEncodedQueryItems
+    _ = c.rangeOfScheme
+    _ = NSURLComponents().rangeOfHost
     _ = c.string
     _ = c.url
     let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withYear, .withWeekOfYear, .withDay, .withDashSeparatorInDate]
     iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     _ = iso.string(from: Date())
     _ = iso.date(from: "2020-01-01T00:00:00.000Z")
@@ -47,7 +51,13 @@ public func foundationClient() {
     let session = URLSession(configuration: config)
     let task = session.dataTask(with: URL(string: "http://example.com")!)
     task.resume()
+    task.suspend()
     task.cancel()
+    let ephemeral = URLSessionConfiguration.ephemeral
+    ephemeral.timeoutIntervalForResource = 5
+    let delegated = URLSession(configuration: ephemeral, delegate: SessionDecisions(), delegateQueue: nil)
+    _ = delegated.uploadTask(with: URLRequest(url: c.url!), fromFile: URL(fileURLWithPath: "/tmp/body"))
+    delegated.getAllTasks { _ in }
     _ = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { _ in }
     _ = Calendar.current.isDateInToday(Date())
     _ = Calendar.current.isDate(Date(), inSameDayAs: Date())
@@ -56,6 +66,18 @@ public func foundationClient() {
     _ = "hello%20world".removingPercentEncoding
     _ = Data([1, 2, 3]).base64EncodedString()
     _ = Data(base64Encoded: "AQID", options: .ignoreUnknownCharacters)
+}
+/// An optional requirement the importer hid would still compile here but never be called, so the selectors
+/// are checked in the IR below.
+final class SessionDecisions: NSObject, URLSessionDataDelegate {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) { completionHandler(.performDefaultHandling, nil) }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(request) }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) { completionHandler(.allow) }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, willCacheResponse proposedResponse: CachedURLResponse,
+                    completionHandler: @escaping (CachedURLResponse?) -> Void) { completionHandler(proposedResponse) }
 }
 public func foundationClasses() -> [AnyClass] {
     [NSURLComponents.self, NSURLQueryItem.self, ISO8601DateFormatter.self,
@@ -72,20 +94,15 @@ import sys
 out = Path(sys.argv[1])
 checks = {
     'protocolClasses': ('func f(_ x: URLSessionConfiguration) { _ = x.protocolClasses }', 'not implemented by the legacy iOS 5 Foundation runtime'),
-    'ephemeral': ('func f() { _ = URLSessionConfiguration.ephemeral }', 'not implemented by the legacy iOS 5 Foundation runtime'),
-    'suspend': ('func f(_ x: URLSessionTask) { x.suspend() }', 'not implemented by the legacy iOS 5 Foundation runtime'),
-    'percentEncodedQueryItems': ('func f(_ x: NSURLComponents) { _ = x.percentEncodedQueryItems }', 'not implemented by the legacy iOS 5 Foundation runtime'),
-    'rangeOfScheme': ('func f(_ x: NSURLComponents) { _ = x.rangeOfScheme }', 'not implemented by the legacy iOS 5 Foundation runtime'),
-    'withWeekOfYear': ('func f() { _ = ISO8601DateFormatter.Options.withWeekOfYear }', 'not implemented by the legacy iOS 5 Foundation runtime'),
-    'guardedRanges': ('@available(iOS 13.0, *) func f(_ x: URLComponents) { _ = x.rangeOfScheme }', 'not implemented by the legacy iOS 5 Foundation runtime'),
-    'guardedQueryItems': ('@available(iOS 13.0, *) func f(_ x: URLComponents) { _ = x.percentEncodedQueryItems }', 'not implemented by the legacy iOS 5 Foundation runtime'),
+    'background': ('func f() { _ = URLSessionConfiguration.background(withIdentifier: "x") }', 'not implemented by the legacy iOS 5 Foundation runtime'),
+    'resumeData': ('func f(_ x: URLSession) { _ = x.downloadTask(withResumeData: Data()) }', 'not implemented by the legacy iOS 5 Foundation runtime'),
     'guardedPriority': ('@available(iOS 13.0, *) func f(_ x: URLSessionTask) { _ = x.priority }', 'not implemented by the legacy iOS 5 Foundation runtime'),
 }
 for name, (source, diagnostic) in checks.items():
     (out / (name + '.swift')).write_text('import Foundation\n' + source + '\n')
     (out / (name + '.expected')).write_text(diagnostic)
 PY
-for name in protocolClasses ephemeral suspend percentEncodedQueryItems rangeOfScheme withWeekOfYear guardedRanges guardedQueryItems guardedPriority; do
+for name in protocolClasses background resumeData guardedPriority; do
   if "$TC/usr/bin/swiftc" "${COMMON[@]}" -typecheck "$OUT/$name.swift" > "$OUT/$name.log" 2>&1; then
     echo "FAIL: unsupported Foundation API $name compiled" >&2
     exit 1
@@ -107,9 +124,14 @@ for name in names:
     assert 'OBJC_CLASS_$_FBP' + name + '"' in ir, ('missing IR backport class', name)
     assert 'OBJC_CLASS_$_NS' + name + '"' not in ir, ('native class reference', name)
     assert re.search(r'\bS _OBJC_CLASS_\$_FBP' + name + r'$', symbols, re.M), ('missing exported runtime class', name)
+for selector in ('URLSession:didReceiveChallenge:completionHandler:',
+                 'URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:',
+                 'URLSession:dataTask:didReceiveResponse:completionHandler:',
+                 'URLSession:dataTask:willCacheResponse:completionHandler:'):
+    assert selector in ir, ('delegate method not exposed to Objective-C', selector)
 for expected in out.glob('*.expected'):
     diagnostic = (out / (expected.stem + '.log')).read_text()
     assert expected.read_text() in diagnostic, (expected.stem, diagnostic)
     assert 'error:' in diagnostic and 'could not build' not in diagnostic and 'failed to build module' not in diagnostic, expected.stem
-print('PASS: real Foundation client, all 9 FBP class references/exports, 9 independent API denials')
+print('PASS: real Foundation client, all 9 FBP class references/exports, 4 independent API denials')
 PY

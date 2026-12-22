@@ -9,12 +9,12 @@ frameworks = root / 'sdk/System/Library/Frameworks'
 # Each supported selector must be independently callable. Unknown selectors on
 # lowered classes must not leak through inherited class availability.
 allowed = {
-    'NSURLComponents': (8, ['initWithString:', 'componentsWithURL:resolvingAgainstBaseURL:', 'scheme', 'setScheme:', 'queryItems', 'setQueryItems:', 'string', 'URLRelativeToURL:']),
+    'NSURLComponents': (8, ['initWithString:', 'componentsWithURL:resolvingAgainstBaseURL:', 'scheme', 'setScheme:', 'queryItems', 'setQueryItems:', 'string', 'URLRelativeToURL:', 'rangeOfScheme', 'percentEncodedQueryItems', 'setPercentEncodedQueryItems:']),
     'NSURLQueryItem': (8, ['initWithName:value:', 'queryItemWithName:value:', 'name', 'value']),
     'NSISO8601DateFormatter': (10, ['stringFromDate:', 'dateFromString:', 'stringFromDate:timeZone:formatOptions:', 'formatOptions', 'setFormatOptions:']),
-    'NSURLSessionConfiguration': (7, ['defaultSessionConfiguration', 'requestCachePolicy', 'setRequestCachePolicy:', 'HTTPAdditionalHeaders']),
-    'NSURLSession': (7, ['sessionWithConfiguration:', 'sessionWithConfiguration:delegate:delegateQueue:', 'dataTaskWithRequest:completionHandler:', 'downloadTaskWithURL:', 'uploadTaskWithRequest:fromData:completionHandler:', 'invalidateAndCancel']),
-    'NSURLSessionTask': (7, ['resume', 'cancel', 'state', 'taskDescription', 'setTaskDescription:']),
+    'NSURLSessionConfiguration': (7, ['defaultSessionConfiguration', 'ephemeralSessionConfiguration', 'requestCachePolicy', 'setRequestCachePolicy:', 'HTTPAdditionalHeaders']),
+    'NSURLSession': (7, ['sessionWithConfiguration:', 'sessionWithConfiguration:delegate:delegateQueue:', 'dataTaskWithRequest:completionHandler:', 'downloadTaskWithURL:', 'uploadTaskWithRequest:fromData:completionHandler:', 'uploadTaskWithRequest:fromFile:', 'uploadTaskWithRequest:fromFile:completionHandler:', 'getAllTasksWithCompletionHandler:', 'invalidateAndCancel']),
+    'NSURLSessionTask': (7, ['resume', 'suspend', 'cancel', 'state', 'taskDescription', 'setTaskDescription:']),
     'NSURLSessionDataTask': (7, []),
     'NSURLSessionUploadTask': (7, []),
     'NSURLSessionDownloadTask': (7, []),
@@ -24,19 +24,19 @@ allowed = {
     'NSCharacterSet': (2, ['URLUserAllowedCharacterSet', 'URLPasswordAllowedCharacterSet', 'URLHostAllowedCharacterSet', 'URLPathAllowedCharacterSet', 'URLQueryAllowedCharacterSet', 'URLFragmentAllowedCharacterSet']),
 }
 denied = {
-    'NSURLComponents': ['unknownInherited', 'percentEncodedQueryItems', 'rangeOfScheme'],
+    'NSURLComponents': ['unknownInherited'],
     'NSURLQueryItem': ['unknownInherited'],
     'NSISO8601DateFormatter': ['unknownInherited'],
-    'NSURLSessionConfiguration': ['ephemeralSessionConfiguration', 'identifier', 'timeoutIntervalForResource', 'protocolClasses', 'HTTPCookieStorage', 'allowsCellularAccess'],
-    'NSURLSession': ['uploadTaskWithRequest:fromFile:', 'downloadTaskWithResumeData:', 'unknownInherited'],
-    'NSURLSessionTask': ['suspend', 'priority', 'unknownInherited'],
+    'NSURLSessionConfiguration': ['identifier', 'protocolClasses', 'HTTPCookieStorage', 'allowsCellularAccess'],
+    'NSURLSession': ['downloadTaskWithResumeData:', 'unknownInherited'],
+    'NSURLSessionTask': ['priority', 'unknownInherited'],
     'NSURLSessionDownloadTask': ['cancelByProducingResumeData:'],
 }
 # Fill out both accessor directions for every supported stored capability.
 for owner, properties in {
     'NSURLComponents': ['scheme', 'user', 'password', 'host', 'port', 'path', 'query', 'fragment', 'percentEncodedUser', 'percentEncodedPassword', 'percentEncodedHost', 'percentEncodedPath', 'percentEncodedQuery', 'percentEncodedFragment', 'queryItems'],
     'NSISO8601DateFormatter': ['timeZone', 'formatOptions'],
-    'NSURLSessionConfiguration': ['requestCachePolicy', 'timeoutIntervalForRequest', 'HTTPAdditionalHeaders', 'HTTPShouldSetCookies', 'HTTPShouldUsePipelining'],
+    'NSURLSessionConfiguration': ['requestCachePolicy', 'timeoutIntervalForRequest', 'timeoutIntervalForResource', 'HTTPAdditionalHeaders', 'HTTPShouldSetCookies', 'HTTPShouldUsePipelining'],
     'NSURLSession': ['sessionDescription'],
     'NSURLSessionTask': ['taskDescription'],
 }.items():
@@ -55,9 +55,8 @@ for owner, (intro, selectors) in allowed.items():
         entries.append((owner, selector, selector in selectors))
         slots = selector.split(':')[:-1]
         decl = ''.join('%s:(SDKObject * _Nonnull)a%d ' % (s, i) for i, s in enumerate(slots)) if slots else selector
-        # Later annotations cannot make missing facade selectors safe, even
-        # inside an availability-annotated function. Other denials inherit.
-        av = ' AV(11)' if selector == 'percentEncodedQueryItems' else (' AV(9)' if selector == 'rangeOfScheme' else '')
+        # Members newer than their class carry their own introduction.
+        av = ' AV(11)' if 'ercentEncodedQueryItems' in selector else (' AV(9)' if selector in ('rangeOfScheme', 'getAllTasksWithCompletionHandler:') else '')
         if intro == 2:
             av = ' AV(%d)' % (10 if owner == 'NSTimer' else (8 if owner == 'NSCalendar' else 7))
         header += '- (SDKObject * _Nonnull)%s%s __attribute__((swift_name("probe%d(%s)")));\n' % (decl, av, index, ':'.join('_' for _ in slots) + (':' if slots else ''))
@@ -67,9 +66,9 @@ for owner, (intro, selectors) in allowed.items():
     header += '@end\n'
 # Protocol members likewise inherit only the protocol introduction in the SDK.
 protocols = {
-    'NSURLSessionDelegate': ['URLSession:didBecomeInvalidWithError:'],
-    'NSURLSessionTaskDelegate': ['URLSession:task:didCompleteWithError:', 'URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:'],
-    'NSURLSessionDataDelegate': ['URLSession:dataTask:didReceiveData:'],
+    'NSURLSessionDelegate': ['URLSession:didBecomeInvalidWithError:', 'URLSession:didReceiveChallenge:completionHandler:'],
+    'NSURLSessionTaskDelegate': ['URLSession:task:didCompleteWithError:', 'URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:', 'URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:', 'URLSession:task:didReceiveChallenge:completionHandler:'],
+    'NSURLSessionDataDelegate': ['URLSession:dataTask:didReceiveData:', 'URLSession:dataTask:didReceiveResponse:completionHandler:', 'URLSession:dataTask:willCacheResponse:completionHandler:'],
     'NSURLSessionDownloadDelegate': ['URLSession:downloadTask:didFinishDownloadingToURL:', 'URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:'],
 }
 for owner, selectors in protocols.items():
@@ -89,6 +88,8 @@ constants = {
     'NSDataBase64Encoding64CharacterLineLength': 7,
     'NSDataBase64DecodingIgnoreUnknownCharacters': 7,
     'NSURLSessionTaskStateRunning': 7,
+    'NSURLSessionResponseAllow': 7,
+    'NSURLSessionAuthChallengeUseCredential': 7,
 }
 for name, intro in constants.items():
     header += 'extern SDKObject * _Nonnull %s AV(%d);\n' % (name, intro)
@@ -123,7 +124,8 @@ def call(index, module='Foundation'):
 
 for index, (owner, selector, supported) in enumerate(entries):
     check('member%d' % index, call(index), error=None if supported else 'not implemented by the legacy iOS 5 Foundation runtime')
-    if selector in ('rangeOfScheme', 'percentEncodedQueryItems'):
+    # Later availability cannot make a missing facade selector safe.
+    if selector == 'unknownInherited':
         guarded = call(index).replace('func f(', '@available(iOS 13.0, *)\nfunc f(')
         check('guarded%d' % index, guarded, error='not implemented by the legacy iOS 5 Foundation runtime')
 # Native later targets see their original API, including the unimplemented paths.
@@ -147,7 +149,7 @@ check('propertyAllowed', 'import Foundation\nfunc f(_ x: Foundation.NSURLCompone
 check('propertyDenied', 'import Foundation\nfunc f(_ x: Foundation.NSURLComponents) -> Foundation.SDKObject { x.probeUnsupported }\n', error='not implemented by the legacy iOS 5 Foundation runtime')
 for name in constants:
     source = 'import Foundation\nfunc f() -> Foundation.SDKObject { Foundation.%s }\n' % name
-    error = ('not implemented' if name.endswith('WeekOfYear') else ('only available' if name.endswith('FutureOption') else None))
+    error = 'only available' if name.endswith('FutureOption') else None
     check(name, source, error=error)
     check(name + '_native', source, target='arm64-apple-ios13.0', legacy=False)
 print('PASS Foundation capability checks:', runs)

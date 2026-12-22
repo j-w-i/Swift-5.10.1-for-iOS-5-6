@@ -194,6 +194,7 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     
 #if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     private func _toStringRange(_ r : NSRange) -> Range<String.Index>? {
         guard let s = self.string else { return nil }
         return Range(r, in: s)
@@ -203,7 +204,9 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     ///
     /// If the component does not exist, nil is returned.
     /// - note: Zero length components are legal. For example, the URL string "scheme://:@/?#" has a zero length user, password, host, query and fragment; the URL strings "scheme:" and "" both have a zero length path.
+#if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     public var rangeOfScheme: Range<String.Index>? {
         return _toStringRange(_handle.map { $0.rangeOfScheme })
     }
@@ -212,7 +215,9 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     ///
     /// If the component does not exist, nil is returned.
     /// - note: Zero length components are legal. For example, the URL string "scheme://:@/?#" has a zero length user, password, host, query and fragment; the URL strings "scheme:" and "" both have a zero length path.
+#if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     public var rangeOfUser: Range<String.Index>? {
         return _toStringRange(_handle.map { $0.rangeOfUser })
     }
@@ -221,7 +226,9 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     ///
     /// If the component does not exist, nil is returned.
     /// - note: Zero length components are legal. For example, the URL string "scheme://:@/?#" has a zero length user, password, host, query and fragment; the URL strings "scheme:" and "" both have a zero length path.
+#if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     public var rangeOfPassword: Range<String.Index>? {
         return _toStringRange(_handle.map { $0.rangeOfPassword })
     }
@@ -230,7 +237,9 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     ///
     /// If the component does not exist, nil is returned.
     /// - note: Zero length components are legal. For example, the URL string "scheme://:@/?#" has a zero length user, password, host, query and fragment; the URL strings "scheme:" and "" both have a zero length path.
+#if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     public var rangeOfHost: Range<String.Index>? {
         return _toStringRange(_handle.map { $0.rangeOfHost })
     }
@@ -239,7 +248,9 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     ///
     /// If the component does not exist, nil is returned.
     /// - note: Zero length components are legal. For example, the URL string "scheme://:@/?#" has a zero length user, password, host, query and fragment; the URL strings "scheme:" and "" both have a zero length path.
+#if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     public var rangeOfPort: Range<String.Index>? {
         return _toStringRange(_handle.map { $0.rangeOfPort })
     }
@@ -248,7 +259,9 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     ///
     /// If the component does not exist, nil is returned.
     /// - note: Zero length components are legal. For example, the URL string "scheme://:@/?#" has a zero length user, password, host, query and fragment; the URL strings "scheme:" and "" both have a zero length path.
+#if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     public var rangeOfPath: Range<String.Index>? {
         return _toStringRange(_handle.map { $0.rangeOfPath })
     }
@@ -257,7 +270,9 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     ///
     /// If the component does not exist, nil is returned.
     /// - note: Zero length components are legal. For example, the URL string "scheme://:@/?#" has a zero length user, password, host, query and fragment; the URL strings "scheme:" and "" both have a zero length path.
+#if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     public var rangeOfQuery: Range<String.Index>? {
         return _toStringRange(_handle.map { $0.rangeOfQuery })
     }
@@ -266,30 +281,12 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     ///
     /// If the component does not exist, nil is returned.
     /// - note: Zero length components are legal. For example, the URL string "scheme://:@/?#" has a zero length user, password, host, query and fragment; the URL strings "scheme:" and "" both have a zero length path.
+#if !LEGACY_IOS5
     @available(macOS 10.11, iOS 9.0, *)
+#endif
     public var rangeOfFragment: Range<String.Index>? {
         return _toStringRange(_handle.map { $0.rangeOfFragment })
     }
-#else
-    // The imported class always names the backport facade, even on newer OSes.
-    // Do not expose selectors it does not implement behind availability guards.
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var rangeOfScheme: Range<String.Index>? { fatalError("unavailable") }
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var rangeOfUser: Range<String.Index>? { fatalError("unavailable") }
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var rangeOfPassword: Range<String.Index>? { fatalError("unavailable") }
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var rangeOfHost: Range<String.Index>? { fatalError("unavailable") }
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var rangeOfPort: Range<String.Index>? { fatalError("unavailable") }
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var rangeOfPath: Range<String.Index>? { fatalError("unavailable") }
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var rangeOfQuery: Range<String.Index>? { fatalError("unavailable") }
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var rangeOfFragment: Range<String.Index>? { fatalError("unavailable") }
-#endif
 
     /// Returns an array of query items for this `URLComponents`, in the order in which they appear in the original query string.
     ///
@@ -311,19 +308,13 @@ public struct URLComponents : ReferenceConvertible, Hashable, Equatable, _Mutabl
     /// Returns an array of query items for this `URLComponents`, in the order in which they appear in the original query string. Any percent-encoding in a query item name or value is retained
     ///
     /// The setter combines an array containing any number of `URLQueryItem`s, each of which represents a single key-value pair, into a query string and sets the `URLComponents` query property. This property assumes the query item names and values are already correctly percent-encoded, and that the query item names do not contain the query item delimiter characters '&' and '='. Attempting to set an incorrectly percent-encoded query item or a query item name with the query item delimiter characters '&' and '=' will cause a `fatalError`.
-#if LEGACY_IOS5
-    @available(*, unavailable, message: "not implemented by the legacy iOS 5 Foundation runtime")
-    public var percentEncodedQueryItems: [URLQueryItem]? {
-        get { fatalError("unavailable") }
-        set { fatalError("unavailable") }
-    }
-#else
+#if !LEGACY_IOS5
     @available(macOS 10.13, iOS 11.0, tvOS 11.0, watchOS 4.0, *)
+#endif
     public var percentEncodedQueryItems: [URLQueryItem]? {
         get { return _handle.map { $0.percentEncodedQueryItems } }
         set { _applyMutation { $0.percentEncodedQueryItems = newValue } }
     }
-#endif
 	
     public func hash(into hasher: inout Hasher) {
         hasher.combine(_handle._uncopiedReference())
