@@ -101,6 +101,8 @@ tests with a Linux-hosted `swift-frontend`, and `check-overlays-linux.sh` compil
 all seven overlays with it. They prove this code's own logic and that it compiles; behaviour against Apple's
 frameworks still needs the simulator and device suites, and linking still needs `ld64`.
 
+See [open device checks](utils/legacy-ios5-mac/DEVICE-CHECKS.md) for the December 2026 parity work.
+
 ## Honest status
 - Verified: a complete fresh-clone, empty-build-root run of `build-all.sh` (see below), including the 5.10.1 iOS stdlib
   built from source; the resulting toolchain passes every iOS 5 qualification check.
