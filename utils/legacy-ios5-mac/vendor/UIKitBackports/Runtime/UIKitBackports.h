@@ -2,6 +2,7 @@
 #pragma once
 #import <UIKit/UIKit.h>
 #import "OAStackView.h"
+#import "UICRefreshControl.h"
 
 @interface UICLayoutAnchor : NSObject
 @property(nonatomic, weak) id item;
@@ -35,17 +36,11 @@
 @property(nonatomic, readonly) UICYAxisAnchor *topAnchor, *bottomAnchor, *centerYAnchor;
 @property(nonatomic, readonly) UICLayoutDimension *widthAnchor, *heightAnchor;
 @end
-@interface UICRefreshControl : UIControl
-@property(nonatomic, readonly, getter=isRefreshing) BOOL refreshing;
-@property(nonatomic, strong) NSAttributedString *attributedTitle;
-@property(nonatomic, strong) UIColor *tintColor;
-- (void)beginRefreshing;
-- (void)endRefreshing;
-@end
 @interface UICStackView : OAStackView @end
 
 // Swift engine bridge; invoked before any constraint factory uses the runtime.
 void UICLegacyInitializeAutoLayout(void);
+void UICEnsureSwiftBridge(void);     // calls it once
 void UICInstallConstraintClassMethods(void);
 NSArray *UICConstraintsWithVisualFormat(NSString *format, NSUInteger options, NSDictionary *metrics, NSDictionary *views);
 id UICMakeConstraint(id first, NSInteger attribute, NSInteger relation, id second, NSInteger secondAttribute, CGFloat multiplier, CGFloat constant);

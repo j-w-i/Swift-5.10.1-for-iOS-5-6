@@ -13,9 +13,17 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
-static const void *UIActivityItemsKey = &UIActivityItemsKey;
+typedef void (^UICActivityCompletion)(NSString *activityType, BOOL completed);
+typedef void (^UICActivityItemsCompletion)(NSString *activityType, BOOL completed, NSArray *returnedItems, NSError *error);
+
+// UIActivityTypeSaveToCameraRoll and UIActivityTypeCopyToPasteboard; the symbols are iOS 6.
+static NSString *const UICActivitySaveImage = @"com.apple.UIKit.activity.SaveToCameraRoll";
+static NSString *const UICActivityCopy = @"com.apple.UIKit.activity.CopyToPasteboard";
 
 @interface UICLegacyActivityViewController : UIViewController <UIActionSheetDelegate>
+@property(nonatomic, copy) UICActivityCompletion completionHandler;
+@property(nonatomic, copy) UICActivityItemsCompletion completionWithItemsHandler;
+@property(nonatomic, copy) NSArray *excludedActivityTypes;
 - (instancetype)initWithActivityItems:(NSArray *)activityItems applicationActivities:(NSArray *)activities;
 @end
 
@@ -49,27 +57,42 @@ static const void *UIActivityItemsKey = &UIActivityItemsKey;
         else if ([item isKindOfClass:[NSURL class]]) hasURL = YES;
         else if ([item isKindOfClass:[NSString class]]) hasText = YES;
     }
-    if (hasImage) [sheet addButtonWithTitle:@"Save Image"];
-    if (hasImage || hasText || hasURL) [sheet addButtonWithTitle:@"Copy"];
+    if (hasImage && ![_excludedActivityTypes containsObject:UICActivitySaveImage]) [sheet addButtonWithTitle:@"Save Image"];
+    if ((hasImage || hasText || hasURL) && ![_excludedActivityTypes containsObject:UICActivityCopy]) [sheet addButtonWithTitle:@"Copy"];
     if (hasURL) [sheet addButtonWithTitle:@"Open in Safari"];
     if (sheet.numberOfButtons <= 1) {
         // Nothing this system can do with the items; dismiss immediately.
-        [self dismissViewControllerAnimated:YES completion:nil];
+        [self finishWithActivity:nil completed:NO];
         return;
     }
     _sheet = sheet;
     [sheet showInView:self.view];
 }
 
+- (void)finishWithActivity:(NSString *)activityType completed:(BOOL)completed {
+    _sheet = nil;
+    UICActivityCompletion handler = _completionHandler;
+    UICActivityItemsCompletion itemsHandler = _completionWithItemsHandler;
+    // UIKit clears both once the controller is done.
+    _completionHandler = nil;
+    _completionWithItemsHandler = nil;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (itemsHandler) itemsHandler(activityType, completed, nil, nil);
+        else if (handler) handler(activityType, completed);
+    }];
+}
+
 - (void)actionSheet:(UIActionSheet *)sheet clickedButtonAtIndex:(NSInteger)index {
-    NSString *title = [sheet buttonTitleAtIndex:index];
+    NSString *title = [sheet buttonTitleAtIndex:index], *activityType = nil;
+    BOOL completed = YES;
     if ([title isEqualToString:@"Save Image"]) {
+        activityType = UICActivitySaveImage;
         for (id item in _items)
             if ([item isKindOfClass:[UIImage class]])
                 UIImageWriteToSavedPhotosAlbum(item, nil, NULL, NULL);
     } else if ([title isEqualToString:@"Copy"]) {
+        activityType = UICActivityCopy;
         UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
-        if (_items.count == 1) pasteboard.image = nil;
         NSMutableArray *copied = [NSMutableArray array];
         for (id item in _items) {
             if ([item isKindOfClass:[UIImage class]]) pasteboard.image = item;
@@ -78,41 +101,28 @@ static const void *UIActivityItemsKey = &UIActivityItemsKey;
         }
         if (copied.count) pasteboard.string = [copied componentsJoinedByString:@"\n"];
     } else if ([title isEqualToString:@"Open in Safari"]) {
+        // No activity type of UIKit's stands for this one, so none is reported.
         for (id item in _items)
             if ([item isKindOfClass:[NSURL class]]) { [[UIApplication sharedApplication] openURL:item]; break; }
+    } else {
+        completed = NO;     // Cancel
     }
-    _sheet = nil;
-    [self dismissViewControllerAnimated:YES completion:nil];
+    [self finishWithActivity:activityType completed:completed];
 }
 
 - (void)actionSheetCancel:(UIActionSheet *)sheet {
-    _sheet = nil;
-    [self dismissViewControllerAnimated:YES completion:nil];
+    [self finishWithActivity:nil completed:NO];
 }
 
 @end
 
-static void UICAddMethodIfAbsent(Class cls, SEL selector, IMP implementation, const char *types) {
-    if (cls && !class_getInstanceMethod(cls, selector))
-        class_addMethod(cls, selector, implementation, types);
-}
-
 __attribute__((constructor)) static void UICInstallActivityViewController(void) {
     @autoreleasepool {
-        // Real UIKit always wins: register only when the class is absent.
+        // Real UIKit always wins: register only when the class is absent. The public class is a subclass of the
+        // implementation, so it has that class's instance variables; copied methods alone would write past the
+        // end of its instances.
         if (objc_getClass("UIActivityViewController")) return;
-        Class created = objc_allocateClassPair([UIViewController class], "UIActivityViewController", 0);
-        if (!created) return;
-        UICAddMethodIfAbsent(created, @selector(initWithActivityItems:applicationActivities:),
-            class_getMethodImplementation([UICLegacyActivityViewController class],
-                @selector(initWithActivityItems:applicationActivities:)), "@@:@@");
-        UICAddMethodIfAbsent(created, @selector(viewDidAppear:),
-            class_getMethodImplementation([UICLegacyActivityViewController class], @selector(viewDidAppear:)), "v@:c");
-        UICAddMethodIfAbsent(created, @selector(actionSheet:clickedButtonAtIndex:),
-            class_getMethodImplementation([UICLegacyActivityViewController class],
-                @selector(actionSheet:clickedButtonAtIndex:)), "v@:@i");
-        UICAddMethodIfAbsent(created, @selector(actionSheetCancel:),
-            class_getMethodImplementation([UICLegacyActivityViewController class], @selector(actionSheetCancel:)), "v@:@");
-        objc_registerClassPair(created);
+        Class created = objc_allocateClassPair([UICLegacyActivityViewController class], "UIActivityViewController", 0);
+        if (created) objc_registerClassPair(created);
     }
 }

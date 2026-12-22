@@ -25,6 +25,8 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+UIC_CHECKED_AVAILABILITY_BEGIN  // NSUserActivity, the one newer class named here, is only used as a type
+
 #pragma mark - Exported constants (values identical to UIKit's)
 
 NSString *const SwiftLegacyUISceneWillConnectNotification = @"UISceneWillConnectNotification";
@@ -41,6 +43,7 @@ NSString *const SwiftLegacyUISceneErrorDomain = @"UISceneErrorDomain";
 
 static const void *UICStateKey = &UICStateKey;
 
+/// The state dictionary, created for the first write.
 static NSMutableDictionary *UICS(id object) {
     NSMutableDictionary *state = objc_getAssociatedObject(object, UICStateKey);
     if (!state) {
@@ -49,15 +52,28 @@ static NSMutableDictionary *UICS(id object) {
     }
     return state;
 }
-static id UICGet(id object, NSString *key) { return [UICS(object) objectForKey:key]; }
+static id UICGet(id object, NSString *key) {
+    return [(NSDictionary *)objc_getAssociatedObject(object, UICStateKey) objectForKey:key];
+}
 static void UICSet(id object, NSString *key, id value) {
-    if (value) [UICS(object) setObject:value forKey:key]; else [UICS(object) removeObjectForKey:key];
+    if (value) [UICS(object) setObject:value forKey:key];
+    else [(NSMutableDictionary *)objc_getAssociatedObject(object, UICStateKey) removeObjectForKey:key];
 }
-static id UICUnretained(id object, NSString *key) {
-    return [(NSValue *)UICGet(object, key) nonretainedObjectValue];
+/// Holds a property UIKit declares weak.
+@interface UICWeakBox : NSObject {
+@public
+    __weak id object;
 }
-static void UICSetUnretained(id object, NSString *key, id value) {
-    UICSet(object, key, value ? [NSValue valueWithNonretainedObject:value] : nil);
+@end
+@implementation UICWeakBox @end
+static id UICGetWeak(id object, NSString *key) {
+    UICWeakBox *box = UICGet(object, key);
+    return box ? box->object : nil;
+}
+static void UICSetWeak(id object, NSString *key, id value) {
+    UICWeakBox *box = nil;
+    if (value) { box = [UICWeakBox new]; box->object = value; }
+    UICSet(object, key, box);
 }
 static NSString *UICNewUUIDString(void) {
     CFUUIDRef uuid = CFUUIDCreate(NULL);
@@ -218,8 +234,8 @@ static NSString *UICStateName(NSInteger state) {
     }
     return self;
 }
-- (id)scene { return UICUnretained(self, @"scene"); }
-- (void)_uic_setScene:(id)scene { UICSetUnretained(self, @"scene", scene); }
+- (id)scene { return UICGetWeak(self, @"scene"); }
+- (void)_uic_setScene:(id)scene { UICSetWeak(self, @"scene", scene); }
 - (void)_uic_setConfiguration:(id)configuration { UICSet(self, @"configuration", configuration); }
 - (NSString *)role { return UICGet(self, @"role"); }
 - (id)configuration { return [UICGet(self, @"configuration") copy]; }
@@ -248,9 +264,11 @@ static NSString *UICStateName(NSInteger state) {
     if (UICGet(self, @"userInfo")) [coder encodeObject:UICGet(self, @"userInfo") forKey:@"userInfo"];
 }
 - (instancetype)initWithCoder:(NSCoder *)coder {
-    return [self _initWithUICRole:[coder decodeObjectForKey:@"role"]
+    self = [self _initWithUICRole:[coder decodeObjectForKey:@"role"]
                      configuration:[coder decodeObjectForKey:@"configuration"]
                         identifier:[coder decodeObjectForKey:@"persistentIdentifier"]];
+    self.userInfo = [coder decodeObjectForKey:@"userInfo"];
+    return self;
 }
 @end
 
@@ -470,9 +488,9 @@ static NSString *UICStateName(NSInteger state) {
 @end
 @implementation UICStatusBarManagerT
 @dynamic windowScene;
-- (instancetype)initWithScene:(id)scene { if ((self = [super init])) UICSetUnretained(self, @"scene", scene); return self; }
-- (id)windowScene { return UICUnretained(self, @"scene"); }
-- (void)setWindowScene:(id)scene { UICSetUnretained(self, @"scene", scene); }
+- (instancetype)initWithScene:(id)scene { if ((self = [super init])) UICSetWeak(self, @"scene", scene); return self; }
+- (id)windowScene { return UICGetWeak(self, @"scene"); }
+- (void)setWindowScene:(id)scene { UICSetWeak(self, @"scene", scene); }
 - (BOOL)isStatusBarHidden { return [UIApplication sharedApplication].statusBarHidden; }
 - (UIStatusBarStyle)statusBarStyle { return [UIApplication sharedApplication].statusBarStyle; }
 - (CGRect)statusBarFrame { return [UIApplication sharedApplication].statusBarFrame; }
@@ -483,10 +501,10 @@ static NSString *UICStateName(NSInteger state) {
 #pragma mark - UIScene
 
 static NSString *UICSceneDescription(id scene) {
-    id session = [scene session];
+    id session = UICGet(scene, @"session");
     return [NSString stringWithFormat:@"<%@: %p; role: %@; persistentIdentifier: %@; activationState: %@>",
             NSStringFromClass([scene class]), scene, UICGet(session, @"role"), UICGet(session, @"identifier"),
-            UICStateName((NSInteger)[scene activationState])];
+            UICStateName([UICGet(scene, @"state") integerValue])];
 }
 
 @interface UICSceneT : UIResponder
@@ -560,18 +578,19 @@ extern id UICSceneTraitCollection(void);
     return UICSceneTraitCollection();
 }
 - (id)sizeRestrictions { return nil; }
+- (id)screenshotService { return nil; }     // documented as null where the service is unavailable
 - (NSArray *)windows {
     NSMutableArray *result = [NSMutableArray array];
     for (UIWindow *window in [UIApplication sharedApplication].windows)
-        if (UICUnretained(window, @"windowScene") == self) [result addObject:window];
+        if (UICGetWeak(window, @"windowScene") == self) [result addObject:window];
     return result;
 }
 - (UIWindow *)keyWindow {
     UIWindow *key = [UIApplication sharedApplication].keyWindow;
-    return (key && UICUnretained(key, @"windowScene") == self) ? key : nil;
+    return (key && UICGetWeak(key, @"windowScene") == self) ? key : nil;
 }
-- (id)activityItemsConfigurationSource { return UICUnretained(self, @"aics"); }
-- (void)setActivityItemsConfigurationSource:(id)value { UICSetUnretained(self, @"aics", value); }
+- (id)activityItemsConfigurationSource { return UICGetWeak(self, @"aics"); }
+- (void)setActivityItemsConfigurationSource:(id)value { UICSetWeak(self, @"aics", value); }
 - (id)statusBarManager {
     id manager = UICGet(self, @"statusBarManager");
     if (!manager) {
@@ -588,16 +607,16 @@ extern id UICSceneTraitCollection(void);
 @implementation UICWindowAdditions
 - (id)initWithWindowScene:(id)scene {
     UIWindow *window = [(UIWindow *)(id)self initWithFrame:[UIScreen mainScreen].bounds];
-    if (window) UICSetUnretained(window, @"windowScene", scene);
+    if (window) UICSetWeak(window, @"windowScene", scene);
     return (id)window;
 }
-- (id)windowScene { return UICUnretained(self, @"windowScene"); }
-- (void)setWindowScene:(id)scene { UICSetUnretained(self, @"windowScene", scene); }
+- (id)windowScene { return UICGetWeak(self, @"windowScene"); }
+- (void)setWindowScene:(id)scene { UICSetWeak(self, @"windowScene", scene); }
 @end
 
 static IMP UICOriginalWindowNextResponder;
 static id UICWindowNextResponder(id self, SEL _cmd) {
-    id scene = UICUnretained(self, @"windowScene");
+    id scene = UICGetWeak(self, @"windowScene");
     return scene ?: ((id (*)(id, SEL))UICOriginalWindowNextResponder)(self, _cmd);
 }
 
@@ -815,6 +834,8 @@ static void UICAppShortcut(id self, SEL _cmd, id app, id item, void (^completion
 /// Replaces `selector` on the delegate's class (remembering the original), or adds it.
 static void UICRoute(Class cls, SEL selector, IMP implementation, const char *types, IMP *original) {
     Method existing = class_getInstanceMethod(cls, selector);
+    // A second delegate whose superclass is already routed: recording our own function would make it call itself.
+    if (existing && method_getImplementation(existing) == implementation) return;
     if (existing) {
         *original = method_getImplementation(existing);
         class_replaceMethod(cls, selector, implementation, method_getTypeEncoding(existing));
@@ -921,23 +942,23 @@ static void UICConnectScene(NSDictionary *launchOptions) {
     id delegate = delegateClass ? [[delegateClass alloc] init] : nil;
     if (delegate) [scene setDelegate:delegate];
 
-    // A configuration storyboard (or the plist's UISceneStoryboardFile) is loaded the
+    // The configuration's storyboard, else the plist's UISceneStoryboardFile, is loaded the
     // way UIKit does: its initial controller becomes the root of a scene window that
     // is handed to the delegate's `window` property.
+    UIStoryboard *storyboard = [configuration storyboard];
     NSString *storyboardName = [defaultPlist objectForKey:@"UISceneStoryboardFile"];
     if ([configuration name] && ![[configuration name] isEqual:[defaultPlist objectForKey:@"UISceneConfigurationName"]])
         storyboardName = [UICConfigurationDictionary([configuration name]) objectForKey:@"UISceneStoryboardFile"];
-    if (storyboardName && UICResponds(delegate, @selector(setWindow:)) && [delegate respondsToSelector:@selector(window)]
+    if ((storyboard || storyboardName) && UICResponds(delegate, @selector(setWindow:)) && [delegate respondsToSelector:@selector(window)]
         && ![delegate window]) {
         // A storyboard iOS cannot open (for example a modern compiled bundle on iOS 5) raises; UIKit would
         // fail the launch, here the scene still connects with an empty window so the app can recover.
-        UIStoryboard *storyboard = nil;
         UIViewController *root = nil;
         @try {
-            storyboard = [UIStoryboard storyboardWithName:storyboardName bundle:nil];
+            if (!storyboard) storyboard = [UIStoryboard storyboardWithName:storyboardName bundle:nil];
             root = [storyboard instantiateInitialViewController];
         } @catch (NSException *exception) {
-            NSLog(@"UIScene storyboard '%@' could not be loaded: %@", storyboardName, [exception reason]);
+            NSLog(@"UIScene storyboard '%@' could not be loaded: %@", storyboardName ?: storyboard, [exception reason]);
         }
         UIWindow *window = ((id (*)(id, SEL, id))objc_msgSend)([UIWindow alloc], sel_registerName("initWithWindowScene:"), scene);
         window.rootViewController = root;
@@ -968,7 +989,10 @@ static void UICConnectScene(NSDictionary *launchOptions) {
 static void UICDidFinishLaunching(NSNotification *note) {
     if (UICSceneMode) return;
     UICManifest = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"];
-    if (![UICManifest isKindOfClass:[NSDictionary class]] || !UICConfigurationDictionary(nil)) { UICManifest = nil; return; }
+    if (![UICManifest isKindOfClass:[NSDictionary class]]) UICManifest = nil;
+    // The manifest may leave the configurations to the application delegate.
+    if (!UICManifest || (!UICConfigurationDictionary(nil) && !UICResponds([UIApplication sharedApplication].delegate,
+            @selector(application:configurationForConnectingSceneSession:options:)))) { UICManifest = nil; return; }
     UICAdaptApplicationDelegate([UIApplication sharedApplication].delegate);   // no-op when already adapted
     // UIKit connects after the launch notification has been delivered to every observer.
     UICSceneMode = YES;               // from here the application-level callbacks belong to the scene
@@ -1036,8 +1060,6 @@ static void UICObserve(NSString *name, void (*handler)(NSNotification *)) {
                                                   usingBlock:^(NSNotification *note) { handler(note); }];
 }
 
-/// Public entry: registers the scene classes (only those UIKit lacks) and arms the
-/// driver. Called from the backports image constructor.
 static IMP UICOriginalSetDelegate;
 static BOOL UICManifestPresent(void) {
     id manifest = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"];
@@ -1051,6 +1073,8 @@ static void UICSetDelegate(id self, SEL _cmd, id delegate) {
 }
 
 void UICInstallUserActivity(void);
+/// Registers the scene classes (only those UIKit lacks) and arms the driver.
+/// Called from the backports image constructor.
 void UICInstallSceneLifecycle(void) {
     UICInstallUserActivity();
     if (objc_getClass("UIScene")) return;   // iOS 13+: Apple's implementation is used as-is.
@@ -1077,8 +1101,11 @@ void UICInstallSceneLifecycle(void) {
     Class window = objc_getClass("UIWindow");
     UICAddMissingMethods(window, [UICWindowAdditions class]);
     Method next = class_getInstanceMethod(window, @selector(nextResponder));
-    if (next && !UICOriginalWindowNextResponder)
-        UICOriginalWindowNextResponder = method_setImplementation(next, (IMP)UICWindowNextResponder);
+    if (next && !UICOriginalWindowNextResponder) {
+        // Added to UIWindow itself: an inherited Method would patch UIView or UIResponder.
+        UICOriginalWindowNextResponder = method_getImplementation(next);
+        class_replaceMethod(window, @selector(nextResponder), (IMP)UICWindowNextResponder, method_getTypeEncoding(next));
+    }
     UICAddMissingMethods(objc_getClass("UIApplication"), [UICApplicationAdditions class]);
 
     Method setter = class_getInstanceMethod(objc_getClass("UIApplication"), @selector(setDelegate:));
@@ -1122,7 +1149,7 @@ void UICInstallSceneLifecycle(void) {
 - (void)addUserInfoEntriesFromDictionary:(NSDictionary *)other {
     NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:self.userInfo ?: [NSDictionary dictionary]];
     [merged addEntriesFromDictionary:other];
-    UICSet(self, @"userInfo", merged);
+    self.userInfo = merged;
 }
 - (BOOL)needsSave { return [UICGet(self, @"needsSave") boolValue]; }
 - (void)setNeedsSave:(BOOL)value { UICSet(self, @"needsSave", @(value)); }
@@ -1130,8 +1157,8 @@ void UICInstallSceneLifecycle(void) {
 - (void)setWebpageURL:(NSURL *)value { UICSet(self, @"webpageURL", [value copy]); }
 - (BOOL)supportsContinuationStreams { return [UICGet(self, @"streams") boolValue]; }
 - (void)setSupportsContinuationStreams:(BOOL)value { UICSet(self, @"streams", @(value)); }
-- (id)delegate { return UICUnretained(self, @"delegate"); }
-- (void)setDelegate:(id)value { UICSetUnretained(self, @"delegate", value); }
+- (id)delegate { return UICGetWeak(self, @"delegate"); }
+- (void)setDelegate:(id)value { UICSetWeak(self, @"delegate", value); }
 - (void)becomeCurrent {}
 - (void)invalidate {}
 @end
@@ -1140,3 +1167,5 @@ void UICInstallUserActivity(void) {
     if (objc_getClass("NSUserActivity")) return;
     UICRegister("NSUserActivity", objc_getClass("NSObject"), [UICUserActivityT class]);
 }
+
+UIC_CHECKED_AVAILABILITY_END

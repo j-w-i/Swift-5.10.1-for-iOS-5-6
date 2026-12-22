@@ -14,7 +14,7 @@
 //  system reports for those devices once it has size classes.
 //
 //  Not replicated: Apple's private traits (image dynamic range, HDR headroom, scene capture state,
-//  list/tab-accessory environments) and the dynamic-appearance / image-configuration categories.
+//  list/tab-accessory environments), imageConfiguration, and the iOS 17 mutable-traits API.
 //
 
 #import <UIKit/UIKit.h>
@@ -233,6 +233,41 @@ UIC_FACTORY(ActiveAppearance, active, NSInteger)
 }
 @end
 
+#pragma mark - Current collection and colour appearance (iOS 13)
+
+// Built on the public accessors only, so Apple's own class on iOS 8..12 can carry these methods too.
+@interface UICTraitCollectionModern : NSObject @end
+@implementation UICTraitCollectionModern
+static NSString *const UICCurrentTraitsKey = @"UICCurrentTraitCollection";
++ (id)currentTraitCollection {
+    return [[[NSThread currentThread] threadDictionary] objectForKey:UICCurrentTraitsKey] ?: [(id)[UIScreen mainScreen] traitCollection];
+}
++ (void)setCurrentTraitCollection:(id)collection {
+    NSMutableDictionary *thread = [[NSThread currentThread] threadDictionary];
+    if (collection) [thread setObject:collection forKey:UICCurrentTraitsKey];
+    else [thread removeObjectForKey:UICCurrentTraitsKey];
+}
+- (void)performAsCurrentTraitCollection:(void (^)(void))actions {
+    NSMutableDictionary *thread = [[NSThread currentThread] threadDictionary];
+    id previous = [thread objectForKey:UICCurrentTraitsKey];
+    [thread setObject:self forKey:UICCurrentTraitsKey];
+    @try { actions(); }
+    @finally {
+        if (previous) [thread setObject:previous forKey:UICCurrentTraitsKey];
+        else [thread removeObjectForKey:UICCurrentTraitsKey];
+    }
+}
+/// The five traits UIKit's header lists as affecting dynamic colours.
+- (BOOL)hasDifferentColorAppearanceComparedToTraitCollection:(id)other {
+    if (!other) other = UICTraitsNew();
+    return [(UICTraitCollectionT *)(id)self userInterfaceIdiom] != [(UICTraitCollectionT *)other userInterfaceIdiom] ||
+           [(UICTraitCollectionT *)(id)self userInterfaceStyle] != [(UICTraitCollectionT *)other userInterfaceStyle] ||
+           [(UICTraitCollectionT *)(id)self displayGamut] != [(UICTraitCollectionT *)other displayGamut] ||
+           [(UICTraitCollectionT *)(id)self accessibilityContrast] != [(UICTraitCollectionT *)other accessibilityContrast] ||
+           [(UICTraitCollectionT *)(id)self userInterfaceLevel] != [(UICTraitCollectionT *)other userInterfaceLevel];
+}
+@end
+
 #pragma mark - Trait resolution for screens, windows, views and controllers
 
 static id UICMerge(id base, id over) {
@@ -269,6 +304,7 @@ id UICSceneTraitCollection(void) { return UICWindowTraits(); }
 
 static const void *UICOverrideKey = &UICOverrideKey;
 
+UIC_CHECKED_AVAILABILITY_BEGIN  // installed together with the methods it calls
 @interface UICTraitAdditions : NSObject @end
 @implementation UICTraitAdditions
 - (id)uic_screenTraitCollection { return UICScreenTraits(); }
@@ -302,6 +338,7 @@ static const void *UICOverrideKey = &UICOverrideKey;
     objc_setAssociatedObject(child, UICOverrideKey, override, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 @end
+UIC_CHECKED_AVAILABILITY_END
 
 #pragma mark - Trait change delivery
 
@@ -319,6 +356,9 @@ static void UICDeliverController(UIViewController *controller, UIInterfaceOrient
         if (![previous isEqual:current]) ((void (*)(id, SEL, id))objc_msgSend)(controller, sel_registerName("traitCollectionDidChange:"), previous);
     }
     for (UIViewController *child in [controller childViewControllers]) UICDeliverController(child, old);
+    // A child reports its ancestor's presentation as its own; follow each presentation once.
+    UIViewController *presented = [controller presentedViewController];
+    if ([presented presentingViewController] == controller) UICDeliverController(presented, old);
 }
 static void UICDeliverView(UIView *view, UIInterfaceOrientation old) {
     if (UICOverridesDidChange(view, UICDefaultViewDidChange)) {
@@ -351,17 +391,23 @@ static void UICAddIfMissing(Class target, SEL targetSelector, Class template, SE
     class_addMethod(target, targetSelector, method_getImplementation(m), method_getTypeEncoding(m));
 }
 
-/// Apple's class on iOS 8..12 lacks the traits added later (style 12, contrast/level/weight 13, active
-/// appearance 14). Add the accessors it is missing as "unspecified" so code written against the newer
+/// Apple's class on iOS 8..12 lacks the traits added later (force touch 9; layout direction, gamut and content
+/// size 10; style 12; contrast/level/weight 13; active appearance 14). Add the accessors it is missing as "unspecified" so code written against the newer
 /// SDK reads defined values instead of raising unrecognized selector. Strictly additive.
 static NSInteger UICUnspecifiedMinusOne(id self, SEL _cmd) { return -1; }
 static NSInteger UICUnspecifiedZero(id self, SEL _cmd) { return 0; }
+static id UICUnspecifiedCategory(id self, SEL _cmd) { return SwiftLegacyUIContentSizeCategoryUnspecified; }
 static id UICFactoryReturningEmpty(id self, SEL _cmd, NSInteger value) {
-    // A trait this OS cannot carry: the collection is returned unspecified rather than raising.
+    // A trait this OS cannot carry: the collection is returned unspecified rather than raising. The ignored
+    // argument is an integer, or an object pointer of the same size (content size category).
     return [[self alloc] init];
 }
 static void UICExtendNativeTraitCollection(Class cls) {
+    const char *integerGetter = sizeof(NSInteger) == 8 ? "q@:" : "i@:";
     struct { const char *getter; IMP imp; } missing[] = {
+        { "forceTouchCapability", (IMP)UICUnspecifiedZero },
+        { "layoutDirection", (IMP)UICUnspecifiedMinusOne },
+        { "displayGamut", (IMP)UICUnspecifiedMinusOne },
         { "userInterfaceStyle", (IMP)UICUnspecifiedZero },
         { "accessibilityContrast", (IMP)UICUnspecifiedMinusOne },
         { "userInterfaceLevel", (IMP)UICUnspecifiedMinusOne },
@@ -370,20 +416,41 @@ static void UICExtendNativeTraitCollection(Class cls) {
     };
     for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); i++) {
         SEL sel = sel_registerName(missing[i].getter);
-        if (!class_getInstanceMethod(cls, sel)) class_addMethod(cls, sel, missing[i].imp, "q@:");
+        if (!class_getInstanceMethod(cls, sel)) class_addMethod(cls, sel, missing[i].imp, integerGetter);
     }
+    SEL category = sel_registerName("preferredContentSizeCategory");
+    if (!class_getInstanceMethod(cls, category)) class_addMethod(cls, category, (IMP)UICUnspecifiedCategory, "@@:");
     Class meta = object_getClass(cls);
-    const char *factories[] = { "traitCollectionWithUserInterfaceStyle:", "traitCollectionWithAccessibilityContrast:",
+    const char *factories[] = { "traitCollectionWithForceTouchCapability:", "traitCollectionWithLayoutDirection:",
+        "traitCollectionWithDisplayGamut:", "traitCollectionWithPreferredContentSizeCategory:", "traitCollectionWithUserInterfaceStyle:", "traitCollectionWithAccessibilityContrast:",
         "traitCollectionWithUserInterfaceLevel:", "traitCollectionWithLegibilityWeight:", "traitCollectionWithActiveAppearance:" };
     for (size_t i = 0; i < sizeof(factories) / sizeof(factories[0]); i++) {
         SEL sel = sel_registerName(factories[i]);
-        if (!class_getInstanceMethod(meta, sel)) class_addMethod(meta, sel, (IMP)UICFactoryReturningEmpty, "@@:q");
+        if (!class_getInstanceMethod(meta, sel)) class_addMethod(meta, sel, (IMP)UICFactoryReturningEmpty,
+            strstr(factories[i], "Category") ? "@@:@" : sizeof(NSInteger) == 8 ? "@@:q" : "@@:i");
     }
+}
+
+static void UICAddMissingMethods(Class target, Class template) {
+    unsigned count = 0;
+    Method *methods = class_copyMethodList(template, &count);
+    for (unsigned i = 0; i < count; i++)
+        if (!class_getInstanceMethod(target, method_getName(methods[i])))
+            class_addMethod(target, method_getName(methods[i]), method_getImplementation(methods[i]), method_getTypeEncoding(methods[i]));
+    free(methods);
+}
+static void UICAddModernTraitMethods(Class cls) {
+    UICAddMissingMethods(cls, [UICTraitCollectionModern class]);
+    UICAddMissingMethods(object_getClass(cls), object_getClass([UICTraitCollectionModern class]));
 }
 
 void UICInstallTraitCollection(void) {
     Class native = objc_getClass("UITraitCollection");
-    if (native) { UICExtendNativeTraitCollection(native); return; }   // iOS 8+: Apple's implementation, extended only where it lacks newer accessors.
+    if (native) {   // iOS 8+: Apple's implementation, extended only where it lacks newer accessors.
+        UICExtendNativeTraitCollection(native);
+        UICAddModernTraitMethods(native);
+        return;
+    }
 
     Class created = objc_allocateClassPair([NSObject class], "UITraitCollection", 0);
     if (!created) return;
@@ -401,16 +468,15 @@ void UICInstallTraitCollection(void) {
     for (unsigned i = 0; i < count; i++) class_addProtocol(created, protocols[i]);
     free(protocols);
     objc_registerClassPair(created);
+    UICAddModernTraitMethods(created);
     UICTraitOffset = ivar_getOffset(class_getInstanceVariable(created, "_uicTraits"));
 
     Class tr = [UICTraitAdditions class];
     UICAddIfMissing([UIScreen class], @selector(traitCollection), tr, @selector(uic_screenTraitCollection));
+    // A window answers as a window, not as a plain view; it goes first, before it can inherit the view's method.
     UICAddIfMissing([UIWindow class], @selector(traitCollection), tr, @selector(uic_windowTraitCollection));
     UICAddIfMissing([UIView class], @selector(traitCollection), tr, @selector(uic_viewTraitCollection));
     UICAddIfMissing([UIViewController class], @selector(traitCollection), tr, @selector(uic_controllerTraitCollection));
-    // A window answers as a window, not as a plain view.
-    class_replaceMethod([UIWindow class], @selector(traitCollection),
-        method_getImplementation(class_getInstanceMethod(tr, @selector(uic_windowTraitCollection))), "@@:");
     UICAddIfMissing([UIView class], sel_registerName("traitCollectionDidChange:"), tr, @selector(uic_noopTraitDidChange:));
     UICAddIfMissing([UIViewController class], sel_registerName("traitCollectionDidChange:"), tr, @selector(uic_noopTraitDidChange:));
     UICDefaultViewDidChange = method_getImplementation(class_getInstanceMethod([UIView class], sel_registerName("traitCollectionDidChange:")));

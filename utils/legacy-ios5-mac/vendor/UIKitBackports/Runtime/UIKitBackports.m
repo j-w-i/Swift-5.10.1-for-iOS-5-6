@@ -6,8 +6,7 @@
 #import <stdarg.h>
 #import <CoreText/CoreText.h>
 
-// Deferred Swift-bridge installation (defined with the image constructor below).
-static void UICEnsureSwiftBridge(void);
+void UICInstallAutoLayoutBootstrap(void);
 void UICInstallSceneLifecycle(void);
 void UICInstallTraitCollection(void);
 void UICInstallCollectionViewDisplay(void);
@@ -122,7 +121,7 @@ static id UICAnchor(id item, NSInteger attribute) {
 - (CGRect)layoutFrame { [self.owningView layoutIfNeeded]; return _proxyView.frame; }
 UIC_ANCHOR_GETTERS
 @end
-static char guidesKey, marginsGuideKey, marginsKey, refreshKey;
+static char guidesKey, marginsGuideKey, marginsKey;
 void UICAddLayoutGuide(UIView *view, UICLayoutGuide *guide) {
     if (guide.owningView == view) return;
     if (guide.owningView) UICRemoveLayoutGuide(guide.owningView, guide);
@@ -144,11 +143,44 @@ static UIEdgeInsets UICMargins(UIView *view) {
 @interface UICViewAdditions : NSObject @end
 @implementation UICViewAdditions
 UIC_ANCHOR_GETTERS
+- (NSArray *)layoutGuides { return [objc_getAssociatedObject(self, &guidesKey) copy] ?: @[]; }
+- (void)addLayoutGuide:(UICLayoutGuide *)guide { UICAddLayoutGuide((UIView *)(id)self, guide); }
+- (void)removeLayoutGuide:(UICLayoutGuide *)guide { UICRemoveLayoutGuide((UIView *)(id)self, guide); }
+- (UIEdgeInsets)layoutMargins { return UICMargins((UIView *)(id)self); }
+- (void)setLayoutMargins:(UIEdgeInsets)value {
+    BOOL changed = !UIEdgeInsetsEqualToEdgeInsets(UICMargins((UIView *)(id)self), value);
+    objc_setAssociatedObject(self, &marginsKey, [NSValue valueWithUIEdgeInsets:value], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UICLayoutGuide *guide = objc_getAssociatedObject(self, &marginsGuideKey);
+    if (guide) guide.proxyView.frame = UIEdgeInsetsInsetRect([(UIView *)(id)self bounds], value);
+    ((void (*)(id, SEL))objc_msgSend)(self, @selector(layoutMarginsDidChange));
+    // The engine skips a solve while nothing it tracks has changed, and margin constraints read the margins
+    // directly. Only for a real change, since views often assign the same margins on every layout pass.
+    SEL invalidate = sel_registerName("invalidateIntrinsicContentSize");
+    if (changed && [(id)self respondsToSelector:invalidate]) ((void (*)(id, SEL))objc_msgSend)(self, invalidate);
+}
+- (void)layoutMarginsDidChange { [(UIView *)(id)self setNeedsLayout]; }
+- (UICLayoutGuide *)layoutMarginsGuide {
+    UICLayoutGuide *guide = objc_getAssociatedObject(self, &marginsGuideKey);
+    if (!guide) {
+        guide = [UICLayoutGuide new]; UICAddLayoutGuide((UIView *)(id)self, guide);
+        UIEdgeInsets insets = [(id)self layoutMargins];
+        guide.proxyView.frame = UIEdgeInsetsInsetRect([(UIView *)(id)self bounds], insets);
+        objc_setAssociatedObject(self, &marginsGuideKey, guide, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return guide;
+}
+@end
+
 // iOS 8 systemLayoutSizeFittingSize:withHorizontalFittingPriority:verticalFittingPriority: for iOS 6 and 7,
 // which only have the single-argument form (both axes at UILayoutPriorityFittingSizeLevel). The view is pinned
 // to the target at the requested priorities for the duration of one measurement, then Apple's own solver
 // answers; the temporary constraints are removed before returning. Each axis is pinned at exactly the
 // requested priority, so a low priority loses to content hugging/compression and a high one wins, as in UIKit.
+// iOS 5 must not get this one: it would keep the Swift engine from adding its own, which it does only where the
+// method is absent.
+UIC_CHECKED_AVAILABILITY_BEGIN  // installed only where UIView has the iOS 6 constraint methods
+@interface UICFittingAdditions : NSObject @end
+@implementation UICFittingAdditions
 - (CGSize)systemLayoutSizeFittingSize:(CGSize)target withHorizontalFittingPriority:(float)horizontal verticalFittingPriority:(float)vertical {
     UIView *view = (UIView *)(id)self;
     Class constraintClass = objc_getClass("NSLayoutConstraint");
@@ -166,80 +198,9 @@ UIC_ANCHOR_GETTERS
     if (pins.count) [view removeConstraints:pins];
     return result;
 }
-- (NSArray *)layoutGuides { return [objc_getAssociatedObject(self, &guidesKey) copy] ?: @[]; }
-- (void)addLayoutGuide:(UICLayoutGuide *)guide { UICAddLayoutGuide((UIView *)(id)self, guide); }
-- (void)removeLayoutGuide:(UICLayoutGuide *)guide { UICRemoveLayoutGuide((UIView *)(id)self, guide); }
-- (UIEdgeInsets)layoutMargins { return UICMargins((UIView *)(id)self); }
-- (void)setLayoutMargins:(UIEdgeInsets)value {
-    objc_setAssociatedObject(self, &marginsKey, [NSValue valueWithUIEdgeInsets:value], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UICLayoutGuide *guide = objc_getAssociatedObject(self, &marginsGuideKey);
-    if (guide) guide.proxyView.frame = UIEdgeInsetsInsetRect([(UIView *)(id)self bounds], value);
-    [(id)self layoutMarginsDidChange];
-}
-- (void)layoutMarginsDidChange { [(UIView *)(id)self setNeedsLayout]; }
-- (UICLayoutGuide *)layoutMarginsGuide {
-    UICLayoutGuide *guide = objc_getAssociatedObject(self, &marginsGuideKey);
-    if (!guide) {
-        guide = [UICLayoutGuide new]; UICAddLayoutGuide((UIView *)(id)self, guide);
-        UIEdgeInsets insets = [(id)self layoutMargins];
-        guide.proxyView.frame = UIEdgeInsetsInsetRect([(UIView *)(id)self bounds], insets);
-        objc_setAssociatedObject(self, &marginsGuideKey, guide, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    return guide;
-}
 @end
+UIC_CHECKED_AVAILABILITY_END
 
-@interface UICRefreshControl ()
-@property(nonatomic, readwrite, getter=isRefreshing) BOOL refreshing;
-- (void)attachToScrollView:(UIScrollView *)scroll;
-@end
-@implementation UICRefreshControl {
-    UIActivityIndicatorView *_spinner;
-    UILabel *_title;
-    __weak UIScrollView *_scroll;
-    BOOL _observing;
-}
-- (instancetype)init { return [self initWithFrame:CGRectMake(0, -60, 320, 60)]; }
-- (instancetype)initWithFrame:(CGRect)frame {
-    if ((self = [super initWithFrame:frame])) {
-        _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray];
-        _spinner.hidesWhenStopped = YES; [self addSubview:_spinner];
-        _title = [UILabel new]; _title.textAlignment = UITextAlignmentCenter; _title.backgroundColor = [UIColor clearColor]; [self addSubview:_title];
-        self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    } return self;
-}
-- (void)layoutSubviews { [super layoutSubviews]; _spinner.center = CGPointMake(CGRectGetMidX(self.bounds), 18); _title.frame = CGRectMake(0, 30, CGRectGetWidth(self.bounds), 25); }
-- (void)setAttributedTitle:(NSAttributedString *)value { _attributedTitle = value; _title.text = [value string]; }
-- (void)setTintColor:(UIColor *)value { _tintColor = value; _spinner.color = value; _title.textColor = value; }
-- (void)beginRefreshing { if (self.refreshing) return; self.refreshing = YES; [_spinner startAnimating]; }
-- (void)endRefreshing { self.refreshing = NO; [_spinner stopAnimating]; }
-- (void)attachToScrollView:(UIScrollView *)scroll {
-    if (_observing) { [_scroll removeObserver:self forKeyPath:@"contentOffset"]; _observing = NO; }
-    _scroll = scroll;
-    if (scroll) { [scroll addObserver:self forKeyPath:@"contentOffset" options:0 context:&refreshKey]; _observing = YES; }
-}
-- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
-    if (context != &refreshKey) { [super observeValueForKeyPath:path ofObject:object change:change context:context]; return; }
-    if (!self.refreshing && !_scroll.dragging && _scroll.contentOffset.y + _scroll.contentInset.top < -60) {
-        [self beginRefreshing]; [self sendActionsForControlEvents:UIControlEventValueChanged];
-    }
-}
-- (void)dealloc { if (_observing && _scroll) [_scroll removeObserver:self forKeyPath:@"contentOffset"]; }
-@end
-@interface UICScrollAdditions : NSObject @end
-@implementation UICScrollAdditions
-- (id)refreshControl { return objc_getAssociatedObject(self, &refreshKey); }
-- (void)setRefreshControl:(UICRefreshControl *)control {
-    UICRefreshControl *old = objc_getAssociatedObject(self, &refreshKey);
-    if ([old isKindOfClass:[UICRefreshControl class]]) [old attachToScrollView:nil];
-    [old removeFromSuperview];
-    objc_setAssociatedObject(self, &refreshKey, control, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (control) {
-        [(UIScrollView *)(id)self addSubview:control]; control.frame = CGRectMake(0, -60, CGRectGetWidth([(UIScrollView *)(id)self bounds]), 60);
-        if ([control isKindOfClass:[UICRefreshControl class]]) [control attachToScrollView:(UIScrollView *)(id)self];
-    }
-}
-@end
 @implementation UICStackView
 // The compiler binds `UIStackView` to this facade at build time because the deployment target is
 // below iOS 9. On a system that ships the real UIStackView (iOS 9+), hand out the real class so the
@@ -256,23 +217,40 @@ UIC_ANCHOR_GETTERS
 - (instancetype)initWithFrame:(CGRect)frame { UICEnsureSwiftBridge(); return [super initWithFrame:frame]; }
 - (instancetype)initWithCoder:(NSCoder *)coder { UICEnsureSwiftBridge(); return [super initWithCoder:coder]; }
 @end
-// Genuine UIKit drawing API (iOS 7+) implemented for the legacy runtime. UIKit
-// attribute names are the same strings CoreText consumes (NSFont/NSColor/
-// NSUnderline), so the measurement is the real text system's own.
+// -[NSString sizeWithAttributes:] (iOS 7), measured with CoreText.
 @interface UICStringDrawingAdditions : NSObject
 - (CGSize)sizeWithAttributes:(NSDictionary *)attributes;
 @end
 
 @implementation UICStringDrawingAdditions
 - (CGSize)sizeWithAttributes:(NSDictionary *)attributes {
-    NSAttributedString *text = [[NSAttributedString alloc]
-        initWithString:(NSString *)(id)self attributes:attributes];
-    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)text);
-    if (!line) return CGSizeZero;
-    CGFloat ascent = 0, descent = 0, leading = 0;
-    double width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-    CFRelease(line);
-    return CGSizeMake((CGFloat)ceil(width), (CGFloat)ceil(ascent + descent + leading));
+    // Only what affects the measurement goes in, as CoreText's own types: iOS 5's CoreText dereferences a UIFont
+    // (what callers of this method pass) as a CTFontRef and faults.
+    NSMutableDictionary *safe = [NSMutableDictionary dictionaryWithCapacity:2];
+    id font = [attributes objectForKey:(__bridge id)kCTFontAttributeName];
+    if ([font isKindOfClass:[UIFont class]]) {
+        CTFontRef ctFont = CTFontCreateWithName((__bridge CFStringRef)[font fontName], [(UIFont *)font pointSize], NULL);
+        font = (__bridge_transfer id)ctFont;
+    } else if (font && CFGetTypeID((__bridge CFTypeRef)font) != CTFontGetTypeID()) font = nil;
+    if (font) [safe setObject:font forKey:(__bridge id)kCTFontAttributeName];
+    id kern = [attributes objectForKey:(__bridge id)kCTKernAttributeName];
+    if ([kern isKindOfClass:[NSNumber class]]) [safe setObject:kern forKey:(__bridge id)kCTKernAttributeName];
+
+    CGFloat width = 0, height = 0;
+    NSArray *lines = [(NSString *)(id)self componentsSeparatedByString:@"\n"];
+    for (NSString *string in lines) {
+        // An empty line has the height of its font, which CoreText only reports for a line with characters.
+        BOOL blank = string.length == 0 && lines.count > 1;
+        NSAttributedString *text = [[NSAttributedString alloc] initWithString:blank ? @" " : string attributes:safe];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+        if (!line) continue;
+        CGFloat ascent = 0, descent = 0, leading = 0;
+        CGFloat advance = (CGFloat)CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+        CFRelease(line);
+        if (!blank) width = MAX(width, advance);
+        height += ascent + descent + leading;
+    }
+    return CGSizeMake((CGFloat)ceil(width), (CGFloat)ceil(height));
 }
 @end
 
@@ -284,18 +262,6 @@ static void UICInstallMissingMethods(Class target, Class template) {
     }
     free(methods);
 }
-// The Swift half of the bridge is deliberately NOT installed from a dyld image
-// initializer and NOT from anything UIKit runs during application startup. On the
-// legacy runtime, Swift-level work (bridging, dynamic casts, stdlib thunks) is
-// only safe once the application is fully up. Installation is therefore triggered
-// by the first real Auto Layout use, which is app code by definition.
-static int UICBootstrapState = 0;  // 0 = pending, 1 = installed
-
-static void UICEnsureSwiftBridge(void) {
-    if (__sync_bool_compare_and_swap(&UICBootstrapState, 0, 1))
-        UICLegacyInitializeAutoLayout();
-}
-
 
 // Full-screen layout default (iOS < 7 only).
 //
@@ -439,40 +405,22 @@ static void UICInstallSpinnerStyles(void) {
     if (setter) UICOriginalSpinnerSet = (void *)method_setImplementation(setter, (IMP)UICSpinnerSet);
 }
 
-// UILabel predates intrinsic-size invalidation. iOS 5's native text setter
-// need not call UIView's public display/layout hooks, so arranged labels could
-// keep the size measured for their original text. Invalidate through the lazy
-// bridge only after it exists; do not run Swift during label/application startup.
-static void (*UICOriginalLabelSetText)(id, SEL, NSString *);
-static void UICLabelSetText(id self, SEL cmd, NSString *text) {
-    NSString *old = [(UILabel *)self text];
-    BOOL changed = old != text && ![old isEqualToString:text];
-    UICOriginalLabelSetText(self, cmd, text);
-    SEL invalidate = sel_registerName("invalidateIntrinsicContentSize");
-    if (changed && [self respondsToSelector:invalidate]) ((void (*)(id, SEL))objc_msgSend)(self, invalidate);
-}
-static void UICInstallLegacyLabelTextInvalidation(void) {
-    Class viewMeta = object_getClass(objc_getClass("UIView"));
-    if (class_getInstanceMethod(viewMeta, sel_registerName("requiresConstraintBasedLayout"))) return;
-    Class label = objc_getClass("UILabel");
-    Method setter = class_getInstanceMethod(label, sel_registerName("setText:"));
-    if (setter) UICOriginalLabelSetText = (void *)method_setImplementation(setter, (IMP)UICLabelSetText);
-}
-
 __attribute__((constructor)) static void UICInstallBackportMethods(void) {
     @autoreleasepool {
         // Constructor work is limited to Objective-C runtime registration: no
         // Foundation objects, no Swift calls, no message sends to UIKit.
         if (!objc_getClass("UILayoutGuide") || !objc_getClass("NSLayoutAnchor"))
             UICInstallMissingMethods([UIView class], [UICViewAdditions class]);
-        UICInstallMissingMethods([UIScrollView class], [UICScrollAdditions class]);
+        if (class_getInstanceMethod([UIView class], sel_registerName("systemLayoutSizeFittingSize:")))
+            UICInstallMissingMethods([UIView class], [UICFittingAdditions class]);
+        UICInstallAutoLayoutBootstrap();
+        UICInstallRefreshControl();
         UICInstallMissingMethods([NSString class], [UICStringDrawingAdditions class]);
         UICInstallFullScreenLayoutDefault();
         UICInstallAutoAdjustDefault();
         UICInstallNativeSafeAreaGuide();
         UICInstallSemanticBackgroundColors();
         UICInstallSpinnerStyles();
-        UICInstallLegacyLabelTextInvalidation();
         UICInstallConstraintItemUnwrapping();
         UICInstallTraitCollection();
         UICInstallCollectionViewDisplay();

@@ -21,6 +21,12 @@ it** and drives launch / foreground / background / URL / user-activity delivery 
   `activationConditions`/`userInfo`/`stateRestorationActivity` match the simulator (iPod).
 * Layout gates (native-parity, direct stack, first-use) and the TestingAPIs device run pass with this build.
 
+## Host tests
+`vendor/UIKitBackports/Tests/run-runtime-host-tests.sh` runs the scene and trait runtime against a small UIKit stand-in. It covers,
+without a device or Apple's UIKit: scenes configured only by `application:configurationForConnectingSceneSession:options:` (no
+`UISceneConfigurations` in the manifest), `UISceneConfiguration.storyboard`, weak `NSUserActivity.delegate`, `UISceneSession` coding with
+`userInfo`, and an application delegate replaced by an instance of a subclass.
+
 ## Known differences / not verified
 * `windowScene(_:didUpdateCoordinateSpace:interfaceOrientation:traitCollection:)` is delivered on orientation change
   (verified: iPod 5.1.1 via a runtime-added method; iPhone 6 at an iOS 10 deployment, with real `UITraitCollection`).
@@ -45,8 +51,14 @@ Registered only when UIKit lacks the class (iOS < 8). Oracle: iOS 27 simulator.
   equality/hash/copy, descriptions, secure coding round trip, enum values, screen/window/view-controller/subview/child-override
   resolution (iPhone/iPod: compact width, regular height portrait, compact height landscape), override readback, and
   `traitCollectionDidChange:` on rotation (controller + view).
-* Not replicated: `currentTraitCollection`/`performAsCurrentTraitCollection:`, dynamic appearance, image configuration,
-  `traitCollectionWithTraits:`/`ByModifyingTraits:`, and Apple's private traits (image dynamic range, HDR headroom, scene capture).
+* `currentTraitCollection` (per thread), `performAsCurrentTraitCollection:` and `hasDifferentColorAppearanceComparedToTraitCollection:`
+  (the five traits UIKit's header lists) are implemented from the header's description and are also added to Apple's class on
+  iOS 8–12. Run on the host only. The importer still keeps them unavailable in Swift; Objective-C can call them.
+* Not replicated: dynamic colours, image configuration, `traitCollectionWithTraits:`/`ByModifyingTraits:` (iOS 17, absent from the
+  SDKs used here), and Apple's private traits (image dynamic range, HDR headroom, scene capture).
+* On rotation `traitCollectionDidChange:` also reaches presented view controllers. Run on the host only.
+* iOS 8 and 9 also lack `forceTouchCapability` (iOS 9), `layoutDirection`, `displayGamut` and `preferredContentSizeCategory` (iOS 10);
+  the runtime adds those the same way as the accessors below. Run on the host only.
 * iPhone 6 (iOS 10.3.3): Apple's real class is used. It lacks the newer accessors (`userInterfaceStyle`, `accessibilityContrast`,
   `userInterfaceLevel`, `legibilityWeight`, `activeAppearance`), which the runtime adds as "unspecified"; without that, reading them
   from a binary built against the newer SDK raised unrecognized selector and aborted the app at launch (fixed, verified). Merge,
