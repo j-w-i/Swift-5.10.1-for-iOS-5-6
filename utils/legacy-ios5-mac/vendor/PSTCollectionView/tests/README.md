@@ -4,6 +4,18 @@ These files are **not** part of the shipped archive. `build-collection-runtime.s
 compiles only `*.m` directly inside `vendor/PSTCollectionView`, so this `tests/`
 directory is ignored by the device build.
 
+## On any machine: host tests
+
+    HOST_CLANG=/path/to/clang vendor/PSTCollectionView/tests/run-host-tests.sh [SRC_DIR]
+
+compiles the sources against `host/`, a small stand-in for UIKit and QuartzCore, and runs `host/*.m`: batch
+updates (including 3000 random batches checked against a model), selection and the editing menu, registration and
+dequeuing, layout changes, what apps do around an update (metric changes, reloads, updates from a completion
+handler), and the methods added to Apple's class. `HOST_CLANG` must compile ARC Objective-C with
+blocks and link a Foundation; on Linux that is a wrapper around clang for GNUstep. The stand-in models geometry,
+hierarchy and layout flags, and runs animations at once, so a pass proves the logic of these sources and nothing
+about UIKit, timing or a device.
+
 ## Why a simulator harness
 
 The runtime is compiled for `armv7-apple-ios5.0` and can only execute on an iOS 5

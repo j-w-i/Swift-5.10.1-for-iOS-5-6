@@ -43,6 +43,7 @@ typedef NS_ENUM(NSUInteger, PSTCollectionViewItemType) {
 @property (nonatomic) CGPoint center;
 @property (nonatomic) CGSize size;
 @property (nonatomic) CATransform3D transform3D;
+@property (nonatomic) CGRect bounds; // iOS 7; the origin is always zero
 @property (nonatomic) CGAffineTransform transform;
 @property (nonatomic) CGFloat alpha;
 @property (nonatomic) NSInteger zIndex; // default is 0
@@ -122,7 +123,14 @@ __attribute__((swift_name("UICollectionViewLayout")))
 - (BOOL)shouldInvalidateLayoutForBoundsChange:(CGRect)newBounds; // return YES to cause the collection view to requery the layout for geometry information
 - (CGPoint)targetContentOffsetForProposedContentOffset:(CGPoint)proposedContentOffset withScrollingVelocity:(CGPoint)velocity; // return a point at which to rest after scrolling - for layouts that want snap-to-point scrolling behavior
 
+- (CGPoint)targetContentOffsetForProposedContentOffset:(CGPoint)proposedContentOffset; // iOS 7: a layout can return the content offset to be applied during transitions
+
 - (CGSize)collectionViewContentSize; // the collection view calls this to update its content size any time it queries new layout information - at least one of the width and height fields must match the respective field of the collection view's bounds
+
+// Right-to-left hooks. This collection view never flips a layout, because UIKit has no right-to-left layout before
+// iOS 9; they are here so that layouts which override or read them work.
+@property (nonatomic, readonly) UIUserInterfaceLayoutDirection developmentLayoutDirection;
+@property (nonatomic, readonly) BOOL flipsHorizontallyInOppositeLayoutDirection; // default NO
 
 @end
 
@@ -142,6 +150,27 @@ __attribute__((swift_name("UICollectionViewLayout")))
 
 - (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDisappearingItemAtIndexPath:(NSIndexPath *)itemIndexPath;
 
+- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForAppearingSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath;
+
+- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDisappearingSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath;
+
+- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForAppearingDecorationElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)decorationIndexPath;
+
+- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDisappearingDecorationElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)decorationIndexPath;
+
+// Called on the incoming and outgoing layout before a layout change, and inside its animation block afterwards (iOS 7).
+- (void)prepareForTransitionToLayout:(PSTCollectionViewLayout *)newLayout;
+
+- (void)prepareForTransitionFromLayout:(PSTCollectionViewLayout *)oldLayout;
+
+- (void)finalizeLayoutTransition;
+
+// For overriding only: this collection view does not animate bounds changes, so it never calls these two.
+- (void)prepareForAnimatedBoundsChange:(CGRect)oldBounds;
+
+- (void)finalizeAnimatedBoundsChange;
+
+// Pre-release names of the supplementary methods above.
 - (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForInsertedSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath;
 
 - (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDeletedSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath;

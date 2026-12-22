@@ -1,39 +1,41 @@
-# Status: vendored, not wired
+# Status
 
-These sources are kept for the iOS 5 collection-view work but are **not** part of
-any package target, so they do not affect normal builds.
+These sources are the collection view of the iOS 5 toolchain profile. `build-collection-runtime.sh` compiles
+every `*.m` in this directory for armv7, and `link-overlay-stage.sh` force-loads the resulting archive into
+`libswiftUIKit.dylib`. An app built with deployment target iOS 5 uses these classes under UIKit's names on every
+OS it runs on; a target of iOS 6 or later uses Apple's classes, with the gaps filled by
+`../UIKitBackports/Runtime/UICCollectionViewDisplay.m`. See `README.md` for the integration and
+`../../COLLECTION-VIEW.md` for measurements and their history.
 
-Why not wired yet: making `UICollectionView` mean PST on iOS 5 and UIKit on
-iOS 6+ without changing app source needs either
-  * compile-time type substitution in the compiler (map UIKit's imported
-    `UICollectionView*` declarations onto these classes for iOS 5 builds), or
-  * per-target selection (iOS 5 build uses PST, iOS 6+ build uses UIKit).
+`SNAPSHOT.json` describes the files as imported from UIKitCompatKit. No build or check compares the present files
+with it.
 
-The shortcuts that were tried and rejected:
-  * Swift `typealias UICollectionView = PSTCollectionView` — ambiguous with
-    UIKit at a 5.0 deployment target, and `obsoleted: 6.0` does not stop the
-    ambiguity.
-  * hiding UIKit's declarations — breaks dependencies (DifferenceKit,
-    DiffableDataSources) that extend `UICollectionView`.
-  * runtime-resolved classes (`ForeignKind::RuntimeOnly`) — the compiler refuses
-    `class MyCell: UICollectionViewCell` ("only visible via the Objective-C
-    runtime"), so cell subclassing is impossible.
+## What is implemented
 
-PST itself is fine: every file compiles for armv7-apple-ios5.0 (one receiver
-cast patched for modern SDKs), and at runtime it registers classes named
-`UICollectionView`, `UICollectionViewCell`, ... below iOS 6 and re-parents its
-classes onto UIKit on iOS 6+.
+* The whole iOS 6 API that the iOS 15 SDK declares for these classes, including the editing menu
+  (`collectionView:shouldShowMenuForItemAtIndexPath:` and its companions).
+* iOS 7: `setCollectionViewLayout:animated:completion:`, the layout transition hooks,
+  `targetContentOffsetForProposedContentOffset:`, attributes' `transform` and `bounds`,
+  invalidation contexts (applied when the app invalidates; not requested for bounds changes).
+* iOS 8: `estimatedItemSize` and preferred attributes, `willDisplay` callbacks, item-level invalidation contexts.
+* iOS 9: pinned section headers and footers, supplementary view accessors.
+* iOS 10: prefetching, `UICollectionViewFlowLayoutAutomaticSize`.
 
-## Update: import-visibility problem
+Which of these Swift code may use without an availability check is decided by the compiler's importer
+(`legacyUIKitDeclarationCeiling` in `lib/ClangImporter/ImportDecl.cpp`), not here.
 
-Renaming UIKit's declarations for iOS 5 and giving the PST classes UIKit Swift
-names works, but only for modules that import the PST module. A dependency that
-writes `extension UICollectionView` while importing just UIKit fails:
+## What is not
 
-    DifferenceKit/Sources/Extensions/UIKitExtension.swift:128:18:
-      error: cannot find type 'UICollectionView' in scope
+* Interactive reordering (iOS 9), interactive layout transitions and `UICollectionViewTransitionLayout` (iOS 7),
+  `useLayoutToLayoutNavigationTransitions`, `remembersLastFocusedIndexPath`, `invalidationContextForBoundsChange:`
+  and the `indexPathsToInsert/DeleteFor...` hooks. An app built for iOS 5 that reaches one of these behind
+  `#available` on a newer OS gets an unrecognised selector, because it still runs on these classes there.
+* Animated bounds changes do not call `prepareForAnimatedBoundsChange:`/`finalizeAnimatedBoundsChange`.
+* Drag and drop, focus, self-sizing headers, and everything from iOS 11 on, except the separate
+  compositional layout in `../CompositionalLayout`.
 
-Swift has no implicit/global import flag (`-module-alias` renames modules, not
-types), so this cannot be solved inside the package. The viable design is to ship
-PST as a *clang module in the toolchain* and have the importer substitute it for
-UIKit's declarations, so every module sees it without an import.
+## How it is tested
+
+`tests/run-host-tests.sh` runs the update, selection, registration and layout-change logic on any machine with an
+Objective-C compiler, against a stand-in for UIKit. The other scripts in `tests/` compare with UIKit in an iOS
+simulator or on a device; see `tests/README.md`.

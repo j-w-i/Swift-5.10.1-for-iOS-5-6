@@ -216,6 +216,14 @@
     return (NSUInteger)offset;
 }
 
+- (BOOL)itemCountsAreValid {
+    return _collectionViewDataFlags.itemCountsAreValid;
+}
+
+- (void)setItemCountsAreValid:(BOOL)valid {
+    _collectionViewDataFlags.itemCountsAreValid = (unsigned int)valid;
+}
+
 - (BOOL)layoutIsPrepared {
     return _collectionViewDataFlags.layoutIsPrepared;
 }

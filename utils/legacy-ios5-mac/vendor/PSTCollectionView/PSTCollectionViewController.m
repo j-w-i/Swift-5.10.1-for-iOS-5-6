@@ -26,22 +26,30 @@
 #pragma mark - NSObject
 
 - (id)initWithCoder:(NSCoder *)coder {
-    self = [super initWithCoder:coder];
-    if (self) {
+    if ((self = [super initWithCoder:coder])) {
         self.layout = [PSTCollectionViewFlowLayout new];
-        self.clearsSelectionOnViewWillAppear = YES;
-        _collectionViewControllerFlags.appearsFirstTime = YES;
+        [self pstCommonSetup];
     }
     return self;
 }
 
-- (id)initWithCollectionViewLayout:(PSTCollectionViewLayout *)layout {
-    if ((self = [super init])) {
-        self.layout = layout;
-        self.clearsSelectionOnViewWillAppear = YES;
-        _collectionViewControllerFlags.appearsFirstTime = YES;
-    }
+- (id)initWithNibName:(NSString *)nibNameOrNil bundle:(NSBundle *)nibBundleOrNil {
+    if ((self = [super initWithNibName:nibNameOrNil bundle:nibBundleOrNil])) [self pstCommonSetup];
     return self;
+}
+
+- (id)initWithCollectionViewLayout:(PSTCollectionViewLayout *)layout {
+    if ((self = [self initWithNibName:nil bundle:nil])) self.layout = layout;
+    return self;
+}
+
+- (void)pstCommonSetup {
+    self.clearsSelectionOnViewWillAppear = YES;
+    _collectionViewControllerFlags.appearsFirstTime = YES;
+}
+
+- (PSTCollectionViewLayout *)collectionViewLayout {
+    return self.layout;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////

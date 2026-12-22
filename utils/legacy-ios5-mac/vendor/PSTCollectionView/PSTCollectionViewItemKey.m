@@ -27,7 +27,7 @@ NSString *const PSTCollectionElementKindCell = @"UICollectionElementKindCell";
     key.indexPath = layoutAttributes.indexPath;
     PSTCollectionViewItemType const itemType = layoutAttributes.representedElementCategory;
     key.type = itemType;
-    key.identifier = layoutAttributes.representedElementKind;
+    key.identifier = itemType == PSTCollectionViewItemTypeCell ? PSTCollectionElementKindCell : layoutAttributes.representedElementKind;
     return key;
 }
 

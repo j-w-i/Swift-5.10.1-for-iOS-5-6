@@ -42,7 +42,4 @@
 // TODO; what's the parameter for?
 - (void)invalidate:(BOOL)arg;
 
-// Make a copy of the current state.
-- (PSTGridLayoutInfo *)snapshot;
-
 @end

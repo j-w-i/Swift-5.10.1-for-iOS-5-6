@@ -8,7 +8,10 @@
 //
 //    * collectionView:willDisplayCell:forItemAtIndexPath:                       (iOS 8)
 //    * collectionView:willDisplaySupplementaryView:forElementKind:atIndexPath:  (iOS 8)
-//    * -visibleSupplementaryViewsOfKind: / -indexPathsForVisibleSupplementaryElementsOfKind: (iOS 9)
+//    * -setCollectionViewLayout:animated:completion:, the attributes' bounds and transform, and
+//      -[UICollectionViewController collectionViewLayout]                      (iOS 7)
+//    * -supplementaryViewForElementKind:atIndexPath:, -visibleSupplementaryViewsOfKind: and
+//      -indexPathsForVisibleSupplementaryElementsOfKind:                       (iOS 9)
 //
 //  Strictly additive: nothing is installed when UIKit already provides the API, and Apple's
 //  implementation always runs first. Observed against the iOS 27 simulator (call order: cell is created
@@ -80,6 +83,33 @@ static NSArray *UICIndexPathsForVisibleSupplementaryElements(UICollectionView *s
     return result;
 }
 
+static UICollectionReusableView *UICSupplementaryView(UICollectionView *self, SEL _cmd, NSString *kind, NSIndexPath *indexPath) {
+    for (UICollectionReusableView *view in UICVisibleSupplementaryViews(self, _cmd, kind))
+        if ([UICAttributesForView(view).indexPath isEqual:indexPath]) return view;
+    return nil;
+}
+
+#pragma mark - iOS 7 conveniences
+
+static void UICSetLayoutWithCompletion(UICollectionView *self, SEL _cmd, UICollectionViewLayout *layout, BOOL animated, void (^completion)(BOOL)) {
+    // The transaction completes when the animations iOS 6 adds inside it have, or at once when there are none.
+    [CATransaction begin];
+    if (completion) [CATransaction setCompletionBlock:^{ completion(YES); }];
+    [self setCollectionViewLayout:layout animated:animated];
+    [CATransaction commit];
+}
+
+static UICollectionViewLayout *UICControllerLayout(UICollectionViewController *self, SEL _cmd) {
+    return [[self collectionView] collectionViewLayout];
+}
+
+static CGRect UICAttributesBounds(UICollectionViewLayoutAttributes *self, SEL _cmd) {
+    return (CGRect){CGPointZero, [self size]};
+}
+static void UICSetAttributesBounds(UICollectionViewLayoutAttributes *self, SEL _cmd, CGRect bounds) {
+    [self setSize:bounds.size];
+}
+
 // iOS 7 affine convenience property; keep the underlying native 3D state.
 static CGAffineTransform UICAttributesTransform(UICollectionViewLayoutAttributes *self, SEL selector) {
     CATransform3D transform = [self transform3D];
@@ -88,20 +118,28 @@ static CGAffineTransform UICAttributesTransform(UICollectionViewLayoutAttributes
 static void UICSetAttributesTransform(UICollectionViewLayoutAttributes *self, SEL selector, CGAffineTransform transform) {
     [self setTransform3D:CATransform3DMakeAffineTransform(transform)];
 }
-static void UICInstallAttributesTransform(Class attributes) {
-    if (!attributes) return;
+/// Adds a method unless the class already has (or inherits) one.
+static void UICAddIfAbsent(Class cls, const char *name, IMP implementation, const char *types) {
+    SEL selector = sel_registerName(name);
+    if (cls && !class_getInstanceMethod(cls, selector)) class_addMethod(cls, selector, implementation, types);
+}
+
+static void UICInstallAttributesConveniences(Class attributes) {
     char getter[128], setter[128];
     snprintf(getter, sizeof getter, "%s@:", @encode(CGAffineTransform));
     snprintf(setter, sizeof setter, "v@:%s", @encode(CGAffineTransform));
-    SEL get = sel_registerName("transform"), set = sel_registerName("setTransform:");
-    if (!class_getInstanceMethod(attributes, get)) class_addMethod(attributes, get, (IMP)UICAttributesTransform, getter);
-    if (!class_getInstanceMethod(attributes, set)) class_addMethod(attributes, set, (IMP)UICSetAttributesTransform, setter);
+    UICAddIfAbsent(attributes, "transform", (IMP)UICAttributesTransform, getter);
+    UICAddIfAbsent(attributes, "setTransform:", (IMP)UICSetAttributesTransform, setter);
+    snprintf(getter, sizeof getter, "%s@:", @encode(CGRect));
+    snprintf(setter, sizeof setter, "v@:%s", @encode(CGRect));
+    UICAddIfAbsent(attributes, "bounds", (IMP)UICAttributesBounds, getter);
+    UICAddIfAbsent(attributes, "setBounds:", (IMP)UICSetAttributesBounds, setter);
 }
 
 #pragma mark - Installation
 
 void UICInstallCollectionViewDisplay(void) {
-    UICInstallAttributesTransform(objc_getClass("UICollectionViewLayoutAttributes"));
+    UICInstallAttributesConveniences(objc_getClass("UICollectionViewLayoutAttributes"));
     Class collectionView = objc_getClass("UICollectionView");
     if (!collectionView) return;                           // iOS 5: PSTCollectionView carries this itself
 
@@ -119,13 +157,13 @@ void UICInstallCollectionViewDisplay(void) {
     // iOS 10 prefetching, only where UIKit does not already have it.
     if (!class_getInstanceMethod(collectionView, sel_registerName("prefetchDataSource"))) UICInstallPrefetching(collectionView);
 
-    // The iOS 9 accessors, only where UIKit does not already have them.
-    SEL visible = sel_registerName("visibleSupplementaryViewsOfKind:");
-    if (!class_getInstanceMethod(collectionView, visible))
-        class_addMethod(collectionView, visible, (IMP)UICVisibleSupplementaryViews, "@@:@");
-    SEL paths = sel_registerName("indexPathsForVisibleSupplementaryElementsOfKind:");
-    if (!class_getInstanceMethod(collectionView, paths))
-        class_addMethod(collectionView, paths, (IMP)UICIndexPathsForVisibleSupplementaryElements, "@@:@");
+    char types[32];
+    snprintf(types, sizeof types, "v@:@%s@?", @encode(BOOL));
+    UICAddIfAbsent(collectionView, "setCollectionViewLayout:animated:completion:", (IMP)UICSetLayoutWithCompletion, types);
+    UICAddIfAbsent(objc_getClass("UICollectionViewController"), "collectionViewLayout", (IMP)UICControllerLayout, "@@:");
+    UICAddIfAbsent(collectionView, "supplementaryViewForElementKind:atIndexPath:", (IMP)UICSupplementaryView, "@@:@@");
+    UICAddIfAbsent(collectionView, "visibleSupplementaryViewsOfKind:", (IMP)UICVisibleSupplementaryViews, "@@:@");
+    UICAddIfAbsent(collectionView, "indexPathsForVisibleSupplementaryElementsOfKind:", (IMP)UICIndexPathsForVisibleSupplementaryElements, "@@:@");
 }
 
 #pragma mark - Self-sizing cells on Apple's UICollectionView (iOS 6, 7)

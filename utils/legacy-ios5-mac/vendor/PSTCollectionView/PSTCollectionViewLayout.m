@@ -9,22 +9,19 @@
 #import "PSTCollectionViewItemKey.h"
 #import "PSTCollectionViewData.h"
 #import "PSTCollectionViewStats.h"
+#import "PSTCollectionViewUpdate.h"
 
 #import <objc/runtime.h>
 
 @interface PSTCollectionView ()
-- (id)currentUpdate;
+- (PSTCollectionViewUpdate *)currentUpdate;
 - (NSDictionary *)visibleViewsDict;
 - (PSTCollectionViewData *)collectionViewData;
-- (CGRect)visibleBoundRects; // visibleBounds is flagged as private API (wtf)
+- (void)pstInvalidateData;
 @end
 
 @interface PSTCollectionReusableView ()
 - (void)setIndexPath:(NSIndexPath *)indexPath;
-@end
-
-@interface PSTCollectionViewUpdateItem ()
-- (BOOL)isSectionOperation;
 @end
 
 @interface PSTCollectionViewLayoutAttributes () {
@@ -37,10 +34,6 @@
 }
 @property (nonatomic) PSTCollectionViewItemType elementCategory;
 @property (nonatomic, copy) NSString *elementKind;
-@end
-
-@interface PSTCollectionViewUpdateItem ()
-- (NSIndexPath *)indexPath;
 @end
 
 @implementation PSTCollectionViewLayoutAttributes
@@ -121,7 +114,7 @@
 #pragma mark - Private
 
 - (NSString *)representedElementKind {
-    return self.elementKind;
+    return self.isCell ? nil : self.elementKind;
 }
 
 - (BOOL)isDecorationView {
@@ -143,6 +136,14 @@
 - (void)setSize:(CGSize)size {
     _size = size;
     [self updateFrame];
+}
+
+- (CGRect)bounds {
+    return (CGRect){CGPointZero, _size};
+}
+
+- (void)setBounds:(CGRect)bounds {
+    self.size = bounds.size;
 }
 
 - (void)setCenter:(CGPoint)center {
@@ -235,8 +236,6 @@
     CGSize _collectionViewBoundsSize;
     NSMutableDictionary *_initialAnimationLayoutAttributesDict;
     NSMutableDictionary *_finalAnimationLayoutAttributesDict;
-    NSMutableIndexSet *_deletedSectionsSet;
-    NSMutableIndexSet *_insertedSectionsSet;
     NSMutableDictionary *_decorationViewClassDict;
     NSMutableDictionary *_decorationViewNibDict;
     NSMutableDictionary *_decorationViewExternalObjectsTables;
@@ -259,8 +258,6 @@
         _decorationViewExternalObjectsTables = [NSMutableDictionary new];
         _initialAnimationLayoutAttributesDict = [NSMutableDictionary new];
         _finalAnimationLayoutAttributesDict = [NSMutableDictionary new];
-        _insertedSectionsSet = [NSMutableIndexSet new];
-        _deletedSectionsSet = [NSMutableIndexSet new];
     }
     return self;
 }
@@ -279,14 +276,14 @@
 #pragma mark - Invalidating the Layout
 
 - (void)invalidateLayout {
-    [[_collectionView collectionViewData] invalidate];
+    [_collectionView pstInvalidateData];
     [_collectionView setNeedsLayout];
 }
 
 - (void)invalidateLayoutWithContext:(PSTCollectionViewLayoutInvalidationContext *)context {
     NSParameterAssert(context);
     if (context.invalidateEverything || context.invalidateDataSourceCounts) {
-        [[_collectionView collectionViewData] invalidate];
+        [_collectionView pstInvalidateData];
     } else if (context.invalidatedItemIndexPaths.count || context.invalidatedSupplementaryIndexPaths.count || context.invalidatedDecorationIndexPaths.count) {
         [[_collectionView collectionViewData] invalidateItemAttributesPreservingContentSize];
     } else {
@@ -355,128 +352,115 @@
     return proposedContentOffset;
 }
 
+- (CGPoint)targetContentOffsetForProposedContentOffset:(CGPoint)proposedContentOffset {
+    return proposedContentOffset;
+}
+
 - (CGSize)collectionViewContentSize {
     return CGSizeZero;
+}
+
+- (UIUserInterfaceLayoutDirection)developmentLayoutDirection {
+    NSString *language = [[NSBundle mainBundle] developmentLocalization];
+    return language && [NSLocale characterDirectionForLanguage:language] == NSLocaleLanguageDirectionRightToLeft ?
+        UIUserInterfaceLayoutDirectionRightToLeft : UIUserInterfaceLayoutDirectionLeftToRight;
+}
+
+- (BOOL)flipsHorizontallyInOppositeLayoutDirection {
+    return NO;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
 #pragma mark - Responding to Collection View Updates
 
 - (void)prepareForCollectionViewUpdates:(NSArray *)updateItems {
-    NSDictionary *update = [_collectionView currentUpdate];
+    PSTCollectionViewUpdate *update = [_collectionView currentUpdate];
 
+    // Views that stay start from where they are now, under their new index path; the others fade out in place.
     for (PSTCollectionReusableView *view in [[_collectionView visibleViewsDict] objectEnumerator]) {
-        PSTCollectionViewLayoutAttributes *attr = [view.layoutAttributes copy];
-        if (attr) {
-            if (attr.isCell) {
-                NSUInteger index = [[update objectForKey:@"oldModel"] globalIndexForItemAtIndexPath:[attr indexPath]];
-                if (index != NSNotFound) {
-                    [attr setIndexPath:[attr indexPath]];
-                }
-            }
-            [_initialAnimationLayoutAttributesDict setObject:attr forKey:[PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:attr]];
+        PSTCollectionViewLayoutAttributes *attributes = [view.layoutAttributes copy];
+        if (!attributes) continue;
+        NSIndexPath *indexPath = attributes.indexPath, *newIndexPath = indexPath;
+        if (attributes.isCell) {
+            newIndexPath = [update indexPathAfterUpdateForItemAtIndexPath:indexPath];
+        } else if (attributes.isSupplementaryView && indexPath.section < update.modelBefore.numberOfSections) {
+            NSInteger section = [update sectionAfterUpdateForSection:indexPath.section];
+            if (section == NSNotFound) newIndexPath = nil;
+            else if (section != indexPath.section) newIndexPath = [NSIndexPath indexPathForRow:indexPath.row inSection:section];
+        }
+        if (newIndexPath) {
+            attributes.indexPath = newIndexPath;
+            [_initialAnimationLayoutAttributesDict setObject:attributes forKey:[PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:attributes]];
+        } else {
+            attributes.alpha = 0;
+            [_finalAnimationLayoutAttributesDict setObject:attributes forKey:[PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:attributes]];
         }
     }
-
-    PSTCollectionViewData *collectionViewData = [_collectionView collectionViewData];
-
-    CGRect bounds = [_collectionView visibleBoundRects];
-
-    for (PSTCollectionViewLayoutAttributes *attr in [collectionViewData layoutAttributesForElementsInRect:bounds]) {
-        if (attr.isCell) {
-            NSInteger index = (NSInteger)[collectionViewData globalIndexForItemAtIndexPath:attr.indexPath];
-
-            index = [[[update objectForKey:@"newToOldIndexMap"] objectAtIndex:(NSUInteger)index] integerValue];
-            if (index != NSNotFound) {
-                PSTCollectionViewLayoutAttributes *finalAttrs = [attr copy];
-                [finalAttrs setIndexPath:[[update objectForKey:@"oldModel"] indexPathForItemAtGlobalIndex:index]];
-                [finalAttrs setAlpha:0];
-                [_finalAnimationLayoutAttributesDict setObject:finalAttrs forKey:[PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:finalAttrs]];
-            }
-        }
-    }
-
-    for (PSTCollectionViewUpdateItem *updateItem in updateItems) {
-        PSTCollectionUpdateAction action = updateItem.updateAction;
-
-        if ([updateItem isSectionOperation]) {
-            if (action == PSTCollectionUpdateActionReload) {
-                [_deletedSectionsSet addIndex:(NSUInteger)[[updateItem indexPathBeforeUpdate] section]];
-                [_insertedSectionsSet addIndex:(NSUInteger)[updateItem indexPathAfterUpdate].section];
-            }
-            else {
-                NSMutableIndexSet *indexSet = action == PSTCollectionUpdateActionInsert ? _insertedSectionsSet : _deletedSectionsSet;
-                [indexSet addIndex:(NSUInteger)[updateItem indexPath].section];
-            }
-        }
-        else {
-            if (action == PSTCollectionUpdateActionDelete) {
-                PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:
-                        [updateItem indexPathBeforeUpdate]];
-
-                PSTCollectionViewLayoutAttributes *attrs = [[_finalAnimationLayoutAttributesDict objectForKey:key] copy];
-
-                if (attrs) {
-                    [attrs setAlpha:0];
-                    [_finalAnimationLayoutAttributesDict setObject:attrs forKey:key];
-                }
-            }
-            else if (action == PSTCollectionUpdateActionReload || action == PSTCollectionUpdateActionInsert) {
-                PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:
-                        [updateItem indexPathAfterUpdate]];
-                PSTCollectionViewLayoutAttributes *attrs = [[_initialAnimationLayoutAttributesDict objectForKey:key] copy];
-
-                if (attrs) {
-                    [attrs setAlpha:0];
-                    [_initialAnimationLayoutAttributesDict setObject:attrs forKey:key];
-                }
-            }
-        }
-    }
-}
-
-- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForAppearingItemAtIndexPath:(NSIndexPath *)itemIndexPath {
-    PSTCollectionViewLayoutAttributes *attrs = [_initialAnimationLayoutAttributesDict objectForKey:[PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:itemIndexPath]];
-
-    if ([_insertedSectionsSet containsIndex:(NSUInteger)[itemIndexPath section]]) {
-        attrs = [attrs copy];
-        [attrs setAlpha:0];
-    }
-    return attrs;
-}
-
-- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDisappearingItemAtIndexPath:(NSIndexPath *)itemIndexPath {
-    PSTCollectionViewLayoutAttributes *attrs = [_finalAnimationLayoutAttributesDict objectForKey:[PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:itemIndexPath]];
-
-    if ([_deletedSectionsSet containsIndex:(NSUInteger)[itemIndexPath section]]) {
-        attrs = [attrs copy];
-        [attrs setAlpha:0];
-    }
-    return attrs;
-
-}
-
-- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForInsertedSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath {
-    PSTCollectionViewLayoutAttributes *attrs = [_initialAnimationLayoutAttributesDict objectForKey:[PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:elementIndexPath]];
-
-    if ([_insertedSectionsSet containsIndex:(NSUInteger)[elementIndexPath section]]) {
-        attrs = [attrs copy];
-        [attrs setAlpha:0];
-    }
-    return attrs;
-
-}
-
-- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDeletedSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath {
-    return nil;
 }
 
 - (void)finalizeCollectionViewUpdates {
     [_initialAnimationLayoutAttributesDict removeAllObjects];
     [_finalAnimationLayoutAttributesDict removeAllObjects];
-    [_deletedSectionsSet removeAllIndexes];
-    [_insertedSectionsSet removeAllIndexes];
 }
+
+static PSTCollectionViewItemKey *PSTElementKey(PSTCollectionViewItemType type, NSString *kind, NSIndexPath *indexPath) {
+    PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey new];
+    key.type = type;
+    key.identifier = kind;
+    key.indexPath = indexPath;
+    return key;
+}
+
+- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForAppearingItemAtIndexPath:(NSIndexPath *)itemIndexPath {
+    PSTCollectionViewLayoutAttributes *attributes = [_initialAnimationLayoutAttributesDict objectForKey:[PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:itemIndexPath]];
+    if (attributes) return attributes;
+    // Inserted items fade in where they will be. Subclasses adjust what super returns, so it must not be nil here.
+    PSTCollectionViewUpdate *update = [_collectionView currentUpdate];
+    if (update && ![update indexPathBeforeUpdateForItemAtIndexPath:itemIndexPath]) {
+        attributes = [[self layoutAttributesForItemAtIndexPath:itemIndexPath] copy];
+        attributes.alpha = 0;
+    }
+    return attributes;
+}
+
+- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDisappearingItemAtIndexPath:(NSIndexPath *)itemIndexPath {
+    return [_finalAnimationLayoutAttributesDict objectForKey:[PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:itemIndexPath]];
+}
+
+- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForAppearingSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath {
+    return [_initialAnimationLayoutAttributesDict objectForKey:PSTElementKey(PSTCollectionViewItemTypeSupplementaryView, elementKind, elementIndexPath)];
+}
+
+- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDisappearingSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath {
+    return [_finalAnimationLayoutAttributesDict objectForKey:PSTElementKey(PSTCollectionViewItemTypeSupplementaryView, elementKind, elementIndexPath)];
+}
+
+- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForAppearingDecorationElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)decorationIndexPath {
+    return [_initialAnimationLayoutAttributesDict objectForKey:PSTElementKey(PSTCollectionViewItemTypeDecorationView, elementKind, decorationIndexPath)];
+}
+
+- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDisappearingDecorationElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)decorationIndexPath {
+    return [_finalAnimationLayoutAttributesDict objectForKey:PSTElementKey(PSTCollectionViewItemTypeDecorationView, elementKind, decorationIndexPath)];
+}
+
+// Pre-release names of the two methods above; kept for layouts written against the original PSTCollectionView.
+- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForInsertedSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath {
+    return [self initialLayoutAttributesForAppearingSupplementaryElementOfKind:elementKind atIndexPath:elementIndexPath];
+}
+
+- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDeletedSupplementaryElementOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)elementIndexPath {
+    return [self finalLayoutAttributesForDisappearingSupplementaryElementOfKind:elementKind atIndexPath:elementIndexPath];
+}
+
+- (void)prepareForTransitionToLayout:(PSTCollectionViewLayout *)newLayout {}
+
+- (void)prepareForTransitionFromLayout:(PSTCollectionViewLayout *)oldLayout {}
+
+- (void)finalizeLayoutTransition {}
+
+- (void)prepareForAnimatedBoundsChange:(CGRect)oldBounds {}
+
+- (void)finalizeAnimatedBoundsChange {}
 
 ///////////////////////////////////////////////////////////////////////////////////////////
 #pragma mark - Registering Decoration Views

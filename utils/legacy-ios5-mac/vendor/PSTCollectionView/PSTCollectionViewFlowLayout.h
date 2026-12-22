@@ -45,6 +45,10 @@ __attribute__((swift_name("UICollectionViewFlowLayout")))
 
 @property (nonatomic) UIEdgeInsets sectionInset;
 
+// Keep the header (footer) of the section at the top (bottom) of the visible bounds on screen (iOS 9); default NO.
+@property (nonatomic) BOOL sectionHeadersPinToVisibleBounds;
+@property (nonatomic) BOOL sectionFootersPinToVisibleBounds;
+
 /*
  Row alignment options exits in the official UICollectionView, but hasn't been made public API.
 

@@ -60,7 +60,6 @@ __attribute__((swift_name("UICollectionView")))
 
 - (void)registerNib:(UINib *)nib forCellWithReuseIdentifier:(NSString *)identifier;
 
-// TODO: implement!
 - (void)registerNib:(UINib *)nib forSupplementaryViewOfKind:(NSString *)kind withReuseIdentifier:(NSString *)identifier;
 
 - (nonnull __kindof PSTCollectionViewCell *)dequeueReusableCellWithReuseIdentifier:(nonnull NSString *)identifier forIndexPath:(nonnull NSIndexPath *)indexPath;
@@ -79,6 +78,7 @@ __attribute__((swift_name("UICollectionView")))
 - (void)reloadData; // discard the dataSource and delegate data and requery as necessary
 
 - (void)setCollectionViewLayout:(PSTCollectionViewLayout *)layout animated:(BOOL)animated; // transition from one layout to another
+- (void)setCollectionViewLayout:(PSTCollectionViewLayout *)layout animated:(BOOL)animated completion:(void (^)(BOOL finished))completion; // iOS 7
 
 // Information about the current state of the collection view.
 
@@ -100,6 +100,7 @@ __attribute__((swift_name("UICollectionView")))
 
 - (NSArray *)indexPathsForVisibleItems;
 // Supplementary views currently on screen (iOS 9). A nil kind matches every kind.
+- (PSTCollectionReusableView *)supplementaryViewForElementKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)indexPath;
 - (NSArray *)visibleSupplementaryViewsOfKind:(NSString *)elementKind;
 - (NSArray *)indexPathsForVisibleSupplementaryElementsOfKind:(NSString *)elementKind;
 

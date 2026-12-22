@@ -48,8 +48,6 @@
 @property (nonatomic, assign, readonly) NSInteger itemsByRowCount;
 @property (nonatomic, assign, readonly) NSInteger indexOfImcompleteRow; // typo as of iOS6B3
 
-//- (PSTGridLayoutSection *)copyFromLayoutInfo:(PSTGridLayoutInfo *)layoutInfo;
-
 // Row access that works for both layouts. A fixed-size section keeps only two row objects (the first,
 // which stands for every complete row, and the last) plus an array of row origins, instead of one row
 // object per row; variable-size sections still hold every row in `rows`.
@@ -83,7 +81,6 @@
 // materialising every row. Used for lazy layout of uniform self-sizing lists.
 - (BOOL)packedSizesAreUniform;
 
-
 // Faster variant of invalidate/compute
 - (void)recomputeFromIndex:(NSInteger)index;
 
@@ -104,8 +101,5 @@
 - (PSTGridLayoutItem *)addItem;
 
 - (PSTGridLayoutRow *)addRow;
-
-// Copy snapshot of current object
-- (PSTGridLayoutSection *)snapshot;
 
 @end

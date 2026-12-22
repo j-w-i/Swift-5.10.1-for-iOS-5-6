@@ -24,8 +24,6 @@
 // Index, within the section, of this row's first item (set by the section while it lays rows out).
 @property (nonatomic, assign) NSInteger firstItemIndex;
 
-//- (PSTGridLayoutRow *)copyFromSection:(PSTGridLayoutSection *)section; // ???
-
 // Add new item to items array.
 - (void)addItem:(PSTGridLayoutItem *)item;
 
@@ -42,8 +40,5 @@
 
 //  Set current row frame invalid.
 - (void)invalidate;
-
-// Copy a snapshot of the current row data
-- (PSTGridLayoutRow *)snapshot;
 
 @end

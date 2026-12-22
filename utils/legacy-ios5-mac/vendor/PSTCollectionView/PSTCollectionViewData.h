@@ -51,6 +51,9 @@
 // Make data to re-evaluate dataSources.
 - (void)invalidate;
 
+// NO after -invalidate, until the counts are asked for again.
+@property (nonatomic) BOOL itemCountsAreValid;
+
 // Requery geometry already updated by the layout without discarding counts or preparation.
 - (void)invalidateLayoutAttributes;
 - (void)invalidateLayoutPreservingItemCounts;

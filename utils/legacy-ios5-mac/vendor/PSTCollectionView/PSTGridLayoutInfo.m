@@ -37,19 +37,6 @@
 ///////////////////////////////////////////////////////////////////////////////////////////
 #pragma mark - Public
 
-- (PSTGridLayoutInfo *)snapshot {
-    PSTGridLayoutInfo *layoutInfo = [self.class new];
-    layoutInfo.sections = self.sections;
-    layoutInfo.rowAlignmentOptions = self.rowAlignmentOptions;
-    layoutInfo.usesFloatingHeaderFooter = self.usesFloatingHeaderFooter;
-    layoutInfo.dimension = self.dimension;
-    layoutInfo.horizontal = self.horizontal;
-    layoutInfo.selfSizing = self.selfSizing;
-    layoutInfo.leftToRight = self.leftToRight;
-    layoutInfo.contentSize = self.contentSize;
-    return layoutInfo;
-}
-
 - (CGRect)frameForItemAtIndexPath:(NSIndexPath *)indexPath {
     PSTGridLayoutSection *section = [self.sections objectAtIndex:(NSUInteger)indexPath.section];
     CGRect itemFrame;

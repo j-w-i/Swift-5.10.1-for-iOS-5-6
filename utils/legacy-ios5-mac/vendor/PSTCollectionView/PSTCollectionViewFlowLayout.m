@@ -7,6 +7,7 @@
 
 #import "PSTCollectionViewFlowLayout.h"
 #import "PSTCollectionView.h"
+#import "PSTCollectionViewData.h"
 #import "PSTGridLayoutItem.h"
 #import "PSTGridLayoutInfo.h"
 #import "PSTGridLayoutRow.h"
@@ -18,6 +19,10 @@
 
 NSString *const PSTCollectionElementKindSectionHeader = @"UICollectionElementKindSectionHeader";
 NSString *const PSTCollectionElementKindSectionFooter = @"UICollectionElementKindSectionFooter";
+
+@interface PSTCollectionView (Data)
+- (PSTCollectionViewData *)collectionViewData;
+@end
 
 // this is not exposed in UICollectionViewFlowLayout
 NSString *const PSTFlowLayoutCommonRowHorizontalAlignmentKey = @"UIFlowLayoutCommonRowHorizontalAlignmentKey";
@@ -189,6 +194,25 @@ static CGRect PSTPixelOrigin(CGRect r, CGFloat scale) {
 
 static char kPSTCachedItemRectsKey;
 
+// Pinned views float above the items of their section.
+static const NSInteger PSTPinnedZIndex = 10;
+
+/// Moves a header (footer) frame, given in content coordinates, to the leading (trailing) edge of the visible
+/// bounds, as far as its section allows: the next (previous) section's header (footer) pushes it off screen.
+/// The attributes are queried again for every bounds origin, so scrolling needs no layout invalidation.
+- (CGRect)pinnedFrame:(CGRect)frame inSectionFrame:(CGRect)section footer:(BOOL)footer {
+    const CGRect bounds = self.collectionView.bounds;
+    const UIEdgeInsets inset = self.collectionView.contentInset;
+    if (_data.horizontal) {
+        if (footer) frame.origin.x = MAX(MIN(frame.origin.x, CGRectGetMaxX(bounds) - inset.right - frame.size.width), CGRectGetMinX(section));
+        else frame.origin.x = MIN(MAX(frame.origin.x, CGRectGetMinX(bounds) + inset.left), CGRectGetMaxX(section) - frame.size.width);
+    } else {
+        if (footer) frame.origin.y = MAX(MIN(frame.origin.y, CGRectGetMaxY(bounds) - inset.bottom - frame.size.height), CGRectGetMinY(section));
+        else frame.origin.y = MIN(MAX(frame.origin.y, CGRectGetMinY(bounds) + inset.top), CGRectGetMaxY(section) - frame.size.height);
+    }
+    return frame;
+}
+
 - (NSArray *)layoutAttributesForElementsInRect:(CGRect)rect {
     // Apple calls _layoutAttributesForItemsInRect
     if (!_data || _needsPrepareLayout) [self prepareLayout];
@@ -214,9 +238,11 @@ static char kPSTCachedItemRectsKey;
             CGRect normalizedHeaderFrame = section.headerFrame;
             normalizedHeaderFrame.origin.x += section.frame.origin.x;
             normalizedHeaderFrame.origin.y += section.frame.origin.y;
+            if (_sectionHeadersPinToVisibleBounds) normalizedHeaderFrame = [self pinnedFrame:normalizedHeaderFrame inSectionFrame:section.frame footer:NO];
             if (!CGRectIsEmpty(normalizedHeaderFrame) && CGRectIntersectsRect(normalizedHeaderFrame, rect)) {
                 PSTCollectionViewLayoutAttributes *layoutAttributes = [[self.class layoutAttributesClass] layoutAttributesForSupplementaryViewOfKind:PSTCollectionElementKindSectionHeader withIndexPath:[NSIndexPath indexPathForRow:0 inSection:(NSInteger)sectionIndex]];
                 layoutAttributes.frame = normalizedHeaderFrame;
+                if (_sectionHeadersPinToVisibleBounds) layoutAttributes.zIndex = PSTPinnedZIndex;
                 [layoutAttributesArray addObject:layoutAttributes];
             }
 
@@ -290,9 +316,11 @@ static char kPSTCachedItemRectsKey;
             CGRect normalizedFooterFrame = section.footerFrame;
             normalizedFooterFrame.origin.x += section.frame.origin.x;
             normalizedFooterFrame.origin.y += section.frame.origin.y;
+            if (_sectionFootersPinToVisibleBounds) normalizedFooterFrame = [self pinnedFrame:normalizedFooterFrame inSectionFrame:section.frame footer:YES];
             if (!CGRectIsEmpty(normalizedFooterFrame) && CGRectIntersectsRect(normalizedFooterFrame, rect)) {
                 PSTCollectionViewLayoutAttributes *layoutAttributes = [[self.class layoutAttributesClass] layoutAttributesForSupplementaryViewOfKind:PSTCollectionElementKindSectionFooter withIndexPath:[NSIndexPath indexPathForRow:0 inSection:(NSInteger)sectionIndex]];
                 layoutAttributes.frame = normalizedFooterFrame;
+                if (_sectionFootersPinToVisibleBounds) layoutAttributes.zIndex = PSTPinnedZIndex;
                 [layoutAttributesArray addObject:layoutAttributes];
             }
         }
@@ -358,11 +386,15 @@ static char kPSTCachedItemRectsKey;
         PSTGridLayoutSection *section = [_data.sections objectAtIndex:sectionIndex];
 
         CGRect normalizedFrame = CGRectZero;
+        BOOL pinned = NO;
+        const BOOL footer = [kind isEqualToString:PSTCollectionElementKindSectionFooter];
         if ([kind isEqualToString:PSTCollectionElementKindSectionHeader]) {
             normalizedFrame = section.headerFrame;
+            pinned = _sectionHeadersPinToVisibleBounds;
         }
-        else if ([kind isEqualToString:PSTCollectionElementKindSectionFooter]) {
+        else if (footer) {
             normalizedFrame = section.footerFrame;
+            pinned = _sectionFootersPinToVisibleBounds;
         }
 
         if (!CGRectIsEmpty(normalizedFrame)) {
@@ -370,7 +402,8 @@ static char kPSTCachedItemRectsKey;
             normalizedFrame.origin.y += section.frame.origin.y;
 
             layoutAttributes = [[self.class layoutAttributesClass] layoutAttributesForSupplementaryViewOfKind:kind withIndexPath:[NSIndexPath indexPathForRow:0 inSection:(NSInteger)sectionIndex]];
-            layoutAttributes.frame = normalizedFrame;
+            layoutAttributes.frame = pinned ? [self pinnedFrame:normalizedFrame inSectionFrame:section.frame footer:footer] : normalizedFrame;
+            if (pinned) layoutAttributes.zIndex = PSTPinnedZIndex;
         }
     }
     return layoutAttributes;
@@ -379,6 +412,10 @@ static char kPSTCachedItemRectsKey;
 - (PSTCollectionViewLayoutAttributes *)layoutAttributesForDecorationViewWithReuseIdentifier:(NSString *)identifier atIndexPath:(NSIndexPath *)indexPath {
     PSTCollectionViewStatsCountersStorage[PSTStatItemDerivations]++;
     return nil;
+}
+
+- (UIUserInterfaceLayoutDirection)developmentLayoutDirection {
+    return UIUserInterfaceLayoutDirectionLeftToRight;
 }
 
 - (CGSize)collectionViewContentSize {
@@ -394,10 +431,67 @@ static char kPSTCachedItemRectsKey;
     return result;
 }
 
+// UIKit relayouts when a metric changes; the app need not invalidate. A new metric says nothing about the data
+// source, so the counts stay: an app may change its data next and announce that with an update.
+- (void)pstMetricDidChange {
+    PSTCollectionViewData *data = [self.collectionView collectionViewData];
+    const BOOL countsWereValid = data.itemCountsAreValid;
+    [self invalidateLayout];
+    if (countsWereValid) data.itemCountsAreValid = YES;
+}
+
+- (void)setMinimumLineSpacing:(CGFloat)spacing {
+    if (spacing == _lineSpacing) return;
+    _lineSpacing = spacing;
+    [self pstMetricDidChange];
+}
+
+- (void)setMinimumInteritemSpacing:(CGFloat)spacing {
+    if (spacing == _interitemSpacing) return;
+    _interitemSpacing = spacing;
+    [self pstMetricDidChange];
+}
+
+- (void)setItemSize:(CGSize)size {
+    if (CGSizeEqualToSize(size, _itemSize)) return;
+    _itemSize = size;
+    [self pstMetricDidChange];
+}
+
+- (void)setScrollDirection:(PSTCollectionViewScrollDirection)scrollDirection {
+    if (scrollDirection == _scrollDirection) return;
+    _scrollDirection = scrollDirection;
+    [self pstMetricDidChange];
+}
+
+- (void)setHeaderReferenceSize:(CGSize)size {
+    if (CGSizeEqualToSize(size, _headerReferenceSize)) return;
+    _headerReferenceSize = size;
+    [self pstMetricDidChange];
+}
+
+- (void)setFooterReferenceSize:(CGSize)size {
+    if (CGSizeEqualToSize(size, _footerReferenceSize)) return;
+    _footerReferenceSize = size;
+    [self pstMetricDidChange];
+}
+
+- (void)setSectionHeadersPinToVisibleBounds:(BOOL)pin {
+    if (pin == _sectionHeadersPinToVisibleBounds) return;
+    _sectionHeadersPinToVisibleBounds = pin;
+    [self pstMetricDidChange];
+}
+
+- (void)setSectionFootersPinToVisibleBounds:(BOOL)pin {
+    if (pin == _sectionFootersPinToVisibleBounds) return;
+    _sectionFootersPinToVisibleBounds = pin;
+    [self pstMetricDidChange];
+}
+
 - (void)setSectionInset:(UIEdgeInsets)sectionInset {
     if (!UIEdgeInsetsEqualToEdgeInsets(sectionInset, _sectionInset)) {
         _sectionInset = sectionInset;
-        [self invalidateLayout];
+        [self pstMetricDidChange];
     }
 }
 

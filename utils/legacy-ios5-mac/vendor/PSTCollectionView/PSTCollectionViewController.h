@@ -19,6 +19,9 @@ __attribute__((swift_name("UICollectionViewController")))
 // Internally used collection view. If not set, created during loadView.
 @property (nonatomic, strong) PSTCollectionView *collectionView;
 
+// The layout the controller was created with (iOS 7).
+@property (nonatomic, readonly) PSTCollectionViewLayout *collectionViewLayout;
+
 // Defaults to YES, and if YES, any selection is cleared in viewWillAppear:
 @property (nonatomic, assign) BOOL clearsSelectionOnViewWillAppear;
 

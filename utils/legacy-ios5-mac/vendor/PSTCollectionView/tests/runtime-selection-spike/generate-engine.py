@@ -18,6 +18,7 @@ public_classes = [
 # and compiler-emitted class symbols private to this experimental implementation.
 private_classes = [
     'PSTCollectionViewExt', 'PSTCollectionViewData', 'PSTCollectionViewItemKey',
+    'PSTCollectionViewUpdate',
     'PSTGridLayoutInfo', 'PSTGridLayoutItem', 'PSTGridLayoutRow', 'PSTGridLayoutSection',
     'PSUICollectionView_', 'PSUICollectionViewCell_', 'PSUICollectionReusableView_',
     'PSUICollectionViewLayout_', 'PSUICollectionViewFlowLayout_',

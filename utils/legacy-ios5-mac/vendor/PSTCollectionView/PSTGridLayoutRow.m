@@ -207,24 +207,6 @@
     [self invalidate];
 }
 
-- (PSTGridLayoutRow *)snapshot {
-    PSTGridLayoutRow *snapshotRow = [self.class new];
-    snapshotRow.section = self.section;
-    snapshotRow.items = self.items;
-    snapshotRow.rowSize = self.rowSize;
-    snapshotRow.rowFrame = self.rowFrame;
-    snapshotRow.index = self.index;
-    snapshotRow.complete = self.complete;
-    snapshotRow.fixedItemSize = self.fixedItemSize;
-    snapshotRow.itemCount = self.itemCount;
-    snapshotRow.firstItemIndex = self.firstItemIndex;
-    return snapshotRow;
-}
-
-- (PSTGridLayoutRow *)copyFromSection:(PSTGridLayoutSection *)section {
-    return nil; // ???
-}
-
 - (NSInteger)itemCount {
     if (self.fixedItemSize) {
         return _itemCount;

@@ -11,6 +11,7 @@
 #import "PSTCollectionViewItemKey.h"
 #import "PSTCollectionViewFlowLayout.h"
 #import "PSTCollectionViewStats.h"
+#import "PSTCollectionViewUpdate.h"
 
 #import <objc/runtime.h>
 #if TARGET_IPHONE_SIMULATOR
@@ -28,17 +29,10 @@
 
 @interface PSTCollectionViewCell (Internal)
 - (void)performSelectionSegue;
+- (void)pstSetShowingMenu:(BOOL)showing;
 @end
 
-@interface PSTCollectionViewUpdateItem ()
-- (NSIndexPath *)indexPath;
-
-- (BOOL)isSectionOperation;
-@end
-
-@interface PSTCollectionViewLayoutAttributes () {
-    char junk[128];
-}
+@interface PSTCollectionViewLayoutAttributes ()
 @property (nonatomic, copy) NSString *elementKind;
 @end
 
@@ -66,7 +60,7 @@ CGFloat PSTSimulatorAnimationDragCoefficient(void);
     NSIndexPath *_pendingSelectionIndexPath;
     NSMutableSet *_pendingDeselectionIndexPaths;
     PSTCollectionViewData *_collectionViewData;
-    id _update;
+    PSTCollectionViewUpdate *_update;           // the batch being applied, for the layout
     CGRect _visibleBoundRects;
     CGRect _preRotationBounds;
     CGPoint _rotationBoundsOffset;
@@ -78,16 +72,14 @@ CGFloat PSTSimulatorAnimationDragCoefficient(void);
     BOOL _pstPrefetchHasOrigin;
     BOOL _pstPrefetchDisabled;
     __unsafe_unretained id<PSTCollectionViewDataSourcePrefetching> _prefetchDataSource;
-    int _updateCount;
+    NSUInteger _batchDepth;                     // performBatchUpdates: blocks currently running
     NSMutableArray *_insertItems;
     NSMutableArray *_deleteItems;
     NSMutableArray *_reloadItems;
     NSMutableArray *_moveItems;
-    NSArray *_originalInsertItems;
-    NSArray *_originalDeleteItems;
     UITouch *_currentTouch;
 
-    void (^_updateCompletionHandler)(BOOL finished);
+    NSMutableArray *_updateCompletionHandlers;  // one per performBatchUpdates: in the current batch
 
     NSMutableDictionary *_cellClassDict;
     NSMutableDictionary *_cellNibDict;
@@ -155,23 +147,37 @@ CGFloat PSTSimulatorAnimationDragCoefficient(void);
 }
 @property (nonatomic, strong) PSTCollectionViewData *collectionViewData;
 @property (nonatomic, strong, readonly) PSTCollectionViewExt *extVars;
-@property (nonatomic, readonly) id currentUpdate;
+@property (nonatomic, readonly) PSTCollectionViewUpdate *currentUpdate;
 @property (nonatomic, readonly) NSDictionary *visibleViewsDict;
 @property (nonatomic, assign) CGRect visibleBoundRects;
 @end
 
 // Used by PSTCollectionView for external variables.
 // (We need to keep the total class size equal to the UICollectionView variant)
-@interface PSTCollectionViewExt : NSObject
+@interface PSTCollectionViewExt : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, unsafe_unretained) id<PSTCollectionViewDelegate> collectionViewDelegate;
 @property (nonatomic, strong) PSTCollectionViewLayout *nibLayout;
 @property (nonatomic, strong) NSDictionary *nibCellsExternalObjects;
 @property (nonatomic, strong) NSDictionary *supplementaryViewsExternalObjects;
 @property (nonatomic, strong) NSIndexPath *touchingIndexPath;
 @property (nonatomic, strong) NSIndexPath *currentIndexPath;
+@property (nonatomic, strong) UILongPressGestureRecognizer *menuRecognizer;
+@property (nonatomic, strong) NSIndexPath *menuIndexPath; // where menuRecognizer was allowed to begin
+@property (nonatomic, strong) PSTCollectionViewCell *menuCell; // the cell the editing menu is shown for
+@end
+
+@interface PSTCollectionView (EditingMenu)
+- (NSIndexPath *)pstMenuIndexPathForGesture:(UIGestureRecognizer *)recognizer;
 @end
 
 @implementation PSTCollectionViewExt
+
+// A recognizer that begins keeps the scroll view's pan from starting, so without a menu to show it has to fail.
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)recognizer {
+    self.menuIndexPath = [(PSTCollectionView *)recognizer.view pstMenuIndexPathForGesture:recognizer];
+    return self.menuIndexPath != nil;
+}
+
 @end
 
 const char kPSTColletionViewExt;
@@ -203,7 +209,7 @@ static BOOL PSTLayoutAttributesAppliedIgnoringViewHidden(PSTCollectionViewLayout
     // by an insert/delete while keeping their geometry.
     if (![current.indexPath isEqual:attributes.indexPath]) return NO;
     if (current.representedElementCategory != attributes.representedElementCategory) return NO;
-    if (![current.representedElementKind isEqual:attributes.representedElementKind]) return NO;
+    if (current.elementKind != attributes.elementKind && ![current.elementKind isEqual:attributes.elementKind]) return NO;
     if (!CGRectEqualToRect(current.frame, attributes.frame)) return NO;
     if (current.hidden != attributes.hidden) return NO;
     if (current.alpha != attributes.alpha) return NO;
@@ -230,6 +236,19 @@ static Class PSTNativeCollectionViewCellClass(void) {
     }
     return cachedClass;
 }
+
+/// The state a view fades in from or out to when nothing else is specified.
+static PSTCollectionViewLayoutAttributes *PSTFadedLayoutAttributes(PSTCollectionViewLayoutAttributes *attributes) {
+    PSTCollectionViewLayoutAttributes *faded = [attributes copy];
+    faded.alpha = 0;
+    return faded;
+}
+
+/// UIKit retires views in an unspecified hash order; this one is deterministic.
+static NSComparator const PSTCompareItemKeys = ^NSComparisonResult(PSTCollectionViewItemKey *x, PSTCollectionViewItemKey *y) {
+    if (x.type != y.type) return x.type < y.type ? NSOrderedAscending : NSOrderedDescending;
+    return [x.indexPath compare:y.indexPath];
+};
 
 static Class PSTNativeCollectionReusableViewClass(void) {
     static Class cachedClass = Nil;
@@ -259,7 +278,8 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 }
 
 - (id)initWithFrame:(CGRect)frame {
-    return [self initWithFrame:frame collectionViewLayout:nil];
+    PSTCollectionViewLayout *layout = nil; // assigned later
+    return [self initWithFrame:frame collectionViewLayout:layout];
 }
 
 - (id)initWithFrame:(CGRect)frame collectionViewLayout:(PSTCollectionViewLayout *)layout {
@@ -312,6 +332,13 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
         self.collectionViewLayout = nibLayout;
         self.extVars.nibLayout = nil;
     }
+}
+
+- (void)dealloc {
+    // The app may keep the layout; its unretained reference must not outlive this view.
+    if (_layout.collectionView == self) _layout.collectionView = nil;
+    if (self.extVars.menuCell) [[NSNotificationCenter defaultCenter] removeObserver:self];
+    self.extVars.menuRecognizer.delegate = nil;
 }
 
 - (NSString *)description {
@@ -506,35 +533,49 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 ///////////////////////////////////////////////////////////////////////////////////////////
 #pragma mark - Public
 
+// The last registration for an identifier wins, whether it is a class or a nib; nil unregisters it.
 - (void)registerClass:(Class)cellClass forCellWithReuseIdentifier:(NSString *)identifier {
-    NSParameterAssert(cellClass);
     NSParameterAssert(identifier);
-    [_cellClassDict setObject:cellClass forKey:identifier];
+    [_cellNibDict removeObjectForKey:identifier];
+    if (cellClass) [_cellClassDict setObject:cellClass forKey:identifier];
+    else [_cellClassDict removeObjectForKey:identifier];
 }
 
 - (void)registerClass:(Class)viewClass forSupplementaryViewOfKind:(NSString *)elementKind withReuseIdentifier:(NSString *)identifier {
-    NSParameterAssert(viewClass);
     NSParameterAssert(elementKind);
     NSParameterAssert(identifier);
     NSString *kindAndIdentifier = [NSString stringWithFormat:@"%@/%@", elementKind, identifier];
-    [_supplementaryViewClassDict setObject:viewClass forKey:kindAndIdentifier];
+    [_supplementaryViewNibDict removeObjectForKey:kindAndIdentifier];
+    if (viewClass) [_supplementaryViewClassDict setObject:viewClass forKey:kindAndIdentifier];
+    else [_supplementaryViewClassDict removeObjectForKey:kindAndIdentifier];
 }
 
 - (void)registerNib:(UINib *)nib forCellWithReuseIdentifier:(NSString *)identifier {
-    NSArray *topLevelObjects = [nib instantiateWithOwner:nil options:nil];
-#pragma unused(topLevelObjects)
-    NSAssert(topLevelObjects.count == 1 && [[topLevelObjects objectAtIndex:0] isKindOfClass:PSTCollectionViewCell.class], @"must contain exactly 1 top level object which is a PSTCollectionViewCell");
-
-    [_cellNibDict setObject:nib forKey:identifier];
+    NSParameterAssert(identifier);
+    [_cellClassDict removeObjectForKey:identifier];
+    if (nib) [_cellNibDict setObject:nib forKey:identifier];
+    else [_cellNibDict removeObjectForKey:identifier];
 }
 
 - (void)registerNib:(UINib *)nib forSupplementaryViewOfKind:(NSString *)kind withReuseIdentifier:(NSString *)identifier {
-    NSArray *topLevelObjects = [nib instantiateWithOwner:nil options:nil];
-#pragma unused(topLevelObjects)
-    NSAssert(topLevelObjects.count == 1 && [[topLevelObjects objectAtIndex:0] isKindOfClass:PSTCollectionReusableView.class], @"must contain exactly 1 top level object which is a PSTCollectionReusableView");
-
+    NSParameterAssert(kind);
+    NSParameterAssert(identifier);
     NSString *kindAndIdentifier = [NSString stringWithFormat:@"%@/%@", kind, identifier];
-    [_supplementaryViewNibDict setObject:nib forKey:kindAndIdentifier];
+    [_supplementaryViewClassDict removeObjectForKey:kindAndIdentifier];
+    if (nib) [_supplementaryViewNibDict setObject:nib forKey:kindAndIdentifier];
+    else [_supplementaryViewNibDict removeObjectForKey:kindAndIdentifier];
+}
+
+/// Instantiates a registered nib. Like UIKit, a nib is only looked at when a view is needed from it.
+- (id)viewFromNib:(UINib *)nib externalObjects:(NSDictionary *)externalObjects identifier:(NSString *)identifier {
+    NSArray *objects = [nib instantiateWithOwner:self options:externalObjects ? @{UINibExternalObjects : externalObjects} : nil];
+    if (objects.count != 1 || ![[objects objectAtIndex:0] isKindOfClass:PSTCollectionReusableView.class])
+        [NSException raise:NSInternalInconsistencyException format:@"invalid nib registered for identifier (%@) - nib must contain exactly one top level object which must be a UICollectionReusableView instance", identifier];
+    return [objects objectAtIndex:0];
+}
+
+static void PSTRaiseUnregistered(NSString *kind, NSString *identifier) {
+    [NSException raise:NSInternalInconsistencyException format:@"could not dequeue a view of kind: %@ with identifier %@ - must register a nib or a class for the identifier or connect a prototype cell in a storyboard", kind, identifier];
 }
 
 - (id)dequeueReusableCellWithReuseIdentifier:(NSString *)identifier forIndexPath:(NSIndexPath *)indexPath {
@@ -559,15 +600,9 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
         [cell prepareForReuse];
         [reusableCells removeObjectAtIndex:reusableCells.count - 1];
     }else {
-        if ([_cellNibDict objectForKey:identifier]) {
-            // Cell was registered via registerNib:forCellWithReuseIdentifier:
-            UINib *cellNib = [_cellNibDict objectForKey:identifier];
-            NSDictionary *externalObjects = [self.extVars.nibCellsExternalObjects objectForKey:identifier];
-            if (externalObjects) {
-                cell = [[cellNib instantiateWithOwner:self options:@{UINibExternalObjects : externalObjects}] objectAtIndex:0];
-            }else {
-                cell = [[cellNib instantiateWithOwner:self options:nil] objectAtIndex:0];
-            }
+        UINib *cellNib = [_cellNibDict objectForKey:identifier];
+        if (cellNib) {
+            cell = [self viewFromNib:cellNib externalObjects:[self.extVars.nibCellsExternalObjects objectForKey:identifier] identifier:identifier];
         }else {
             Class cellClass = [_cellClassDict objectForKey:identifier];
             // compatibility layer
@@ -575,9 +610,7 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
             if (collectionViewCellClass && [cellClass isEqual:collectionViewCellClass]) {
                 cellClass = PSTCollectionViewCell.class;
             }
-            if (cellClass == nil) {
-                @throw [NSException exceptionWithName:NSInvalidArgumentException reason:[NSString stringWithFormat:@"Class not registered for identifier %@", identifier] userInfo:nil];
-            }
+            if (cellClass == nil) PSTRaiseUnregistered(PSTCollectionElementKindCell, identifier);
             if (attributes) {
                 cell = [[cellClass alloc] initWithFrame:attributes.frame];
             }else {
@@ -601,41 +634,27 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
         [view prepareForReuse];
         [reusableViews removeObjectAtIndex:reusableViews.count - 1];
     }else {
-        if ([_supplementaryViewNibDict objectForKey:kindAndIdentifier]) {
-            // supplementary view was registered via registerNib:forCellWithReuseIdentifier:
-            UINib *supplementaryViewNib = [_supplementaryViewNibDict objectForKey:kindAndIdentifier];
-            NSDictionary *externalObjects = [self.extVars.supplementaryViewsExternalObjects objectForKey:kindAndIdentifier];
-            if (externalObjects) {
-                view = [[supplementaryViewNib instantiateWithOwner:self options:@{UINibExternalObjects : externalObjects}] objectAtIndex:0];
-            }else {
-                view = [[supplementaryViewNib instantiateWithOwner:self options:nil] objectAtIndex:0];
-            }
+        UINib *supplementaryViewNib = [_supplementaryViewNibDict objectForKey:kindAndIdentifier];
+        if (supplementaryViewNib) {
+            view = [self viewFromNib:supplementaryViewNib externalObjects:[self.extVars.supplementaryViewsExternalObjects objectForKey:kindAndIdentifier] identifier:identifier];
         }else {
             Class viewClass = [_supplementaryViewClassDict objectForKey:kindAndIdentifier];
             Class reusableViewClass = PSTNativeCollectionReusableViewClass();
             if (reusableViewClass && [viewClass isEqual:reusableViewClass]) {
                 viewClass = PSTCollectionReusableView.class;
             }
-            if (viewClass == nil) {
-                @throw [NSException exceptionWithName:NSInvalidArgumentException reason:[NSString stringWithFormat:@"Class not registered for kind/identifier %@", kindAndIdentifier] userInfo:nil];
+            if (viewClass == nil) PSTRaiseUnregistered(elementKind, identifier);
+            PSTCollectionViewLayoutAttributes *attributes = nil;
+            if (_pstLayoutAttributesBeingApplied &&
+                !_pstLayoutAttributesBeingApplied.isCell &&
+                [_pstLayoutAttributesBeingApplied.representedElementKind isEqual:elementKind] &&
+                [_pstLayoutAttributesBeingApplied.indexPath isEqual:indexPath]) {
+                attributes = _pstLayoutAttributesBeingApplied;
+                PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached]++;
+            } else {
+                attributes = [self.collectionViewLayout layoutAttributesForSupplementaryViewOfKind:elementKind atIndexPath:indexPath];
             }
-            if (self.collectionViewLayout) {
-                PSTCollectionViewLayoutAttributes *attributes = nil;
-                if (_pstLayoutAttributesBeingApplied &&
-                    !_pstLayoutAttributesBeingApplied.isCell &&
-                    [_pstLayoutAttributesBeingApplied.representedElementKind isEqual:elementKind] &&
-                    [_pstLayoutAttributesBeingApplied.indexPath isEqual:indexPath]) {
-                    attributes = _pstLayoutAttributesBeingApplied;
-                    PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached]++;
-                } else {
-                    attributes = [self.collectionViewLayout layoutAttributesForSupplementaryViewOfKind:elementKind atIndexPath:indexPath];
-                }
-                if (attributes) {
-                    view = [[viewClass alloc] initWithFrame:attributes.frame];
-                }
-            }else {
-                view = [viewClass new];
-            }
+            view = [[viewClass alloc] initWithFrame:attributes ? attributes.frame : CGRectZero];
         }
         view.collectionView = self;
         view.reuseIdentifier = identifier;
@@ -654,17 +673,9 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
         [view prepareForReuse];
         [reusableViews removeObjectAtIndex:reusableViews.count - 1];
     }else {
-        NSDictionary *decorationViewNibDict = collectionViewLayout.decorationViewNibDict;
-        NSDictionary *decorationViewExternalObjects = collectionViewLayout.decorationViewExternalObjectsTables;
-        if ([decorationViewNibDict objectForKey:elementKind]) {
-            // supplementary view was registered via registerNib:forCellWithReuseIdentifier:
-            UINib *supplementaryViewNib = [decorationViewNibDict objectForKey:elementKind];
-            NSDictionary *externalObjects = [decorationViewExternalObjects objectForKey:elementKind];
-            if (externalObjects) {
-                view = [[supplementaryViewNib instantiateWithOwner:self options:@{UINibExternalObjects : externalObjects}] objectAtIndex:0];
-            }else {
-                view = [[supplementaryViewNib instantiateWithOwner:self options:nil] objectAtIndex:0];
-            }
+        UINib *decorationViewNib = [collectionViewLayout.decorationViewNibDict objectForKey:elementKind];
+        if (decorationViewNib) {
+            view = [self viewFromNib:decorationViewNib externalObjects:[collectionViewLayout.decorationViewExternalObjectsTables objectForKey:elementKind] identifier:elementKind];
         }else {
             NSDictionary *decorationViewClassDict = collectionViewLayout.decorationViewClassDict;
             Class viewClass = [decorationViewClassDict objectForKey:elementKind];
@@ -715,7 +726,10 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 }
 
 - (void)reloadData {
-    if (_reloadingSuspendedCount != 0) return;
+    if (_reloadingSuspendedCount != 0) {
+        _collectionViewFlags.reloadSkippedDuringSuspension = YES; // done by -resumeReloads
+        return;
+    }
     [_pstPrefetchedIndexPaths removeAllObjects];
     _pstPrefetchHasOrigin = NO;
     // Index paths identify new content after a reload; neither measured sizes nor
@@ -730,30 +744,8 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
     // the key/value retain-and-release work on every reload.
     NSDictionary *retiring = _allVisibleViewsDict;
     _allVisibleViewsDict = [NSMutableDictionary new];
-    // UIKit's retire order is an unspecified hash order; use a deterministic one.
-    NSArray *retiringKeys = [[retiring allKeys] sortedArrayUsingComparator:^NSComparisonResult(PSTCollectionViewItemKey *x, PSTCollectionViewItemKey *y) {
-        if (x.type != y.type) return x.type < y.type ? NSOrderedAscending : NSOrderedDescending;
-        return [x.indexPath compare:y.indexPath];
-    }];
-    for (PSTCollectionViewItemKey *key in retiringKeys) {
-        id obj = [retiring objectForKey:key];
-        if (![obj isKindOfClass:UIView.class]) continue;
-        PSTCollectionReusableView *view = obj;
-        [view pstSetHiddenForReuse:YES]; // stays attached until reused, as under UIKit
-        if (key.type == PSTCollectionViewItemTypeCell) {
-            if (_collectionViewFlags.delegateDidEndDisplayingCell)
-                [self.delegate collectionView:self didEndDisplayingCell:(PSTCollectionViewCell *)view forItemAtIndexPath:key.indexPath];
-            [self reuseCell:(PSTCollectionViewCell *)view];
-        } else if (key.type == PSTCollectionViewItemTypeSupplementaryView) {
-            if (_collectionViewFlags.delegateDidEndDisplayingSupplementaryView)
-                [self.delegate collectionView:self didEndDisplayingSupplementaryView:view forElementOfKind:key.identifier atIndexPath:key.indexPath];
-            [self reuseSupplementaryView:view];
-        } else if (key.type == PSTCollectionViewItemTypeDecorationView) {
-            if (_collectionViewFlags.delegateDidEndDisplayingSupplementaryView)
-                [self.delegate collectionView:self didEndDisplayingSupplementaryView:view forElementOfKind:key.identifier atIndexPath:key.indexPath];
-            [self reuseDecorationView:view];
-        }
-    }
+    for (PSTCollectionViewItemKey *key in [[retiring allKeys] sortedArrayUsingComparator:PSTCompareItemKeys])
+        [self pstRetireView:[retiring objectForKey:key] forKey:key];
 
     for (NSIndexPath *indexPath in _indexPathsForSelectedItems) {
         PSTCollectionViewCell *selectedCell = [self cellForItemAtIndexPath:indexPath];
@@ -788,8 +780,12 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 }
 
 - (NSIndexPath *)indexPathForItemAtPoint:(CGPoint)point {
-    PSTCollectionViewLayoutAttributes *attributes = [[self.collectionViewLayout layoutAttributesForElementsInRect:CGRectMake(point.x, point.y, 1, 1)] lastObject];
-    return attributes.indexPath;
+    // Only items count: a header, footer or decoration at the point is not one. The front-most item wins.
+    PSTCollectionViewLayoutAttributes *found = nil;
+    for (PSTCollectionViewLayoutAttributes *attributes in [self.collectionViewLayout layoutAttributesForElementsInRect:CGRectMake(point.x, point.y, 1, 1)]) {
+        if (attributes.isCell && CGRectContainsPoint(attributes.frame, point) && (!found || attributes.zIndex >= found.zIndex)) found = attributes;
+    }
+    return found.indexPath;
 }
 
 - (NSIndexPath *)indexPathForCell:(PSTCollectionViewCell *)cell {
@@ -828,19 +824,15 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 }
 
 - (PSTCollectionViewCell *)cellForItemAtIndexPath:(NSIndexPath *)indexPath {
-    // NSInteger index = [_collectionViewData globalIndexForItemAtIndexPath:indexPath];
-    // TODO Apple uses some kind of globalIndex for this.
-    __block PSTCollectionViewCell *cell = nil;
-    [_allVisibleViewsDict enumerateKeysAndObjectsWithOptions:0 usingBlock:^(id key, id obj, BOOL *stop) {
-        PSTCollectionViewItemKey *itemKey = (PSTCollectionViewItemKey *)key;
-        if (itemKey.type == PSTCollectionViewItemTypeCell) {
-            if ([itemKey.indexPath isEqual:indexPath]) {
-                cell = obj;
-                *stop = YES;
-            }
-        }
-    }];
-    return cell;
+    return [_allVisibleViewsDict objectForKey:[PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:indexPath]];
+}
+
+- (PSTCollectionReusableView *)supplementaryViewForElementKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)indexPath {
+    PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey new];
+    key.type = PSTCollectionViewItemTypeSupplementaryView;
+    key.identifier = elementKind;
+    key.indexPath = indexPath;
+    return [_allVisibleViewsDict objectForKey:key];
 }
 
 - (NSArray *)indexPathsForVisibleItems {
@@ -1077,62 +1069,109 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
     }
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////
+#pragma mark - Editing Menu
+
+/// The item under the touch when the delegate allows a menu for it.
+- (NSIndexPath *)pstMenuIndexPathForGesture:(UIGestureRecognizer *)recognizer {
+    NSIndexPath *indexPath = [self indexPathForItemAtPoint:[recognizer locationInView:self]];
+    if (!indexPath || ![self cellForItemAtIndexPath:indexPath] || !_collectionViewFlags.delegateSupportsMenus) return nil;
+    return [self.delegate collectionView:self shouldShowMenuForItemAtIndexPath:indexPath] ? indexPath : nil;
+}
+
+- (void)pstHandleMenuGesture:(UILongPressGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan) return;
+    NSIndexPath *indexPath = self.extVars.menuIndexPath;
+    PSTCollectionViewCell *cell = indexPath ? [self cellForItemAtIndexPath:indexPath] : nil;
+    if (!cell) return;
+
+    // The touch belongs to the menu now: it must not select the item when it ends.
+    if (self.extVars.touchingIndexPath) {
+        [self unhighlightItemAtIndexPath:self.extVars.touchingIndexPath animated:YES notifyDelegate:YES];
+        self.extVars.touchingIndexPath = nil;
+        self.extVars.currentIndexPath = nil;
+        [self cellTouchCancelled];
+    }
+
+    [self pstMenuDidHide:nil];
+    self.extVars.menuCell = cell;
+    [cell pstSetShowingMenu:YES];
+    if (![cell becomeFirstResponder]) {
+        [self pstMenuDidHide:nil];
+        return;
+    }
+    // The menu asks the first responder which of its items apply, and does not appear when none does.
+    UIMenuController *menu = [UIMenuController sharedMenuController];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(pstMenuDidHide:) name:UIMenuControllerDidHideMenuNotification object:nil];
+    [menu setTargetRect:cell.bounds inView:cell];
+    [menu setMenuVisible:YES animated:YES];
+}
+
+- (void)pstMenuDidHide:(NSNotification *)notification {
+    PSTCollectionViewCell *cell = self.extVars.menuCell;
+    if (!cell) return;
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:UIMenuControllerDidHideMenuNotification object:nil];
+    self.extVars.menuCell = nil;
+    [cell pstSetShowingMenu:NO];
+    [cell resignFirstResponder];
+}
+
+- (BOOL)pstCanPerformAction:(SEL)action forCell:(PSTCollectionViewCell *)cell sender:(id)sender {
+    NSIndexPath *indexPath = [self indexPathForCell:cell];
+    id<PSTCollectionViewDelegate> delegate = self.delegate;
+    return indexPath && [delegate respondsToSelector:@selector(collectionView:canPerformAction:forItemAtIndexPath:withSender:)] &&
+        [delegate collectionView:self canPerformAction:action forItemAtIndexPath:indexPath withSender:sender];
+}
+
+- (void)pstPerformAction:(SEL)action forCell:(PSTCollectionViewCell *)cell sender:(id)sender {
+    NSIndexPath *indexPath = [self indexPathForCell:cell];
+    id<PSTCollectionViewDelegate> delegate = self.delegate;
+    if (indexPath && [delegate respondsToSelector:@selector(collectionView:performAction:forItemAtIndexPath:withSender:)])
+        [delegate collectionView:self performAction:action forItemAtIndexPath:indexPath withSender:sender];
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
+#pragma mark - Selection
+
 - (void)userSelectedItemAtIndexPath:(NSIndexPath *)indexPath {
     if (self.allowsMultipleSelection && [_indexPathsForSelectedItems containsObject:indexPath]) {
         [self deselectItemAtIndexPath:indexPath animated:YES notifyDelegate:YES];
     }
     else if (self.allowsSelection) {
+        if (_collectionViewFlags.delegateShouldSelectItemAtIndexPath && ![self.delegate collectionView:self shouldSelectItemAtIndexPath:indexPath]) {
+            [self cellTouchCancelled]; // the previous selection stays, so show it again
+            return;
+        }
         [self selectItemAtIndexPath:indexPath animated:YES scrollPosition:PSTCollectionViewScrollPositionNone notifyDelegate:YES];
     }
 }
 
-// select item, notify delegate (internal)
+// The delegate and storyboard segues only hear of selections the user makes.
 - (void)selectItemAtIndexPath:(NSIndexPath *)indexPath animated:(BOOL)animated scrollPosition:(PSTCollectionViewScrollPosition)scrollPosition notifyDelegate:(BOOL)notifyDelegate {
-    if (self.allowsMultipleSelection && [_indexPathsForSelectedItems containsObject:indexPath]) {
-        BOOL shouldDeselect = YES;
-        if (notifyDelegate && _collectionViewFlags.delegateShouldDeselectItemAtIndexPath) {
-            shouldDeselect = [self.delegate collectionView:self shouldDeselectItemAtIndexPath:indexPath];
-        }
-
-        if (shouldDeselect) {
-            [self deselectItemAtIndexPath:indexPath animated:animated notifyDelegate:notifyDelegate];
-        }
+    if (!self.allowsMultipleSelection) {
+        for (NSIndexPath *selectedIndexPath in [_indexPathsForSelectedItems allObjects])
+            if (![selectedIndexPath isEqual:indexPath]) [self deselectItemAtIndexPath:selectedIndexPath animated:animated notifyDelegate:notifyDelegate];
     }
-    else {
-        // either single selection, or wasn't already selected in multiple selection mode
-        BOOL shouldSelect = YES;
-        if (notifyDelegate && _collectionViewFlags.delegateShouldSelectItemAtIndexPath) {
-            shouldSelect = [self.delegate collectionView:self shouldSelectItemAtIndexPath:indexPath];
-        }
 
-        if (!self.allowsMultipleSelection) {
-            // now unselect the previously selected cell for single selection
-            NSIndexPath *tempDeselectIndexPath = _indexPathsForSelectedItems.anyObject;
-            if (tempDeselectIndexPath && ![tempDeselectIndexPath isEqual:indexPath]) {
-                [self deselectItemAtIndexPath:tempDeselectIndexPath animated:YES notifyDelegate:YES];
-            }
-        }
+    PSTCollectionViewCell *selectedCell = [self cellForItemAtIndexPath:indexPath];
+    selectedCell.selected = YES;
+    [_indexPathsForSelectedItems addObject:indexPath];
+    if (notifyDelegate) [selectedCell performSelectionSegue];
 
-        if (shouldSelect) {
-            PSTCollectionViewCell *selectedCell = [self cellForItemAtIndexPath:indexPath];
-            selectedCell.selected = YES;
+    if (scrollPosition != PSTCollectionViewScrollPositionNone)
+        [self scrollToItemAtIndexPath:indexPath atScrollPosition:scrollPosition animated:animated];
 
-            [_indexPathsForSelectedItems addObject:indexPath];
-
-            [selectedCell performSelectionSegue];
-
-            if (scrollPosition != PSTCollectionViewScrollPositionNone) {
-                [self scrollToItemAtIndexPath:indexPath atScrollPosition:scrollPosition animated:animated];
-            }
-
-            if (notifyDelegate && _collectionViewFlags.delegateDidSelectItemAtIndexPath) {
-                [self.delegate collectionView:self didSelectItemAtIndexPath:indexPath];
-            }
-        }
-    }
+    if (notifyDelegate && _collectionViewFlags.delegateDidSelectItemAtIndexPath)
+        [self.delegate collectionView:self didSelectItemAtIndexPath:indexPath];
 }
 
 - (void)selectItemAtIndexPath:(NSIndexPath *)indexPath animated:(BOOL)animated scrollPosition:(PSTCollectionViewScrollPosition)scrollPosition {
+    if (!self.allowsSelection) return;
+    if (!indexPath) { // documented as clearing the selection
+        for (NSIndexPath *selectedIndexPath in [_indexPathsForSelectedItems allObjects])
+            [self deselectItemAtIndexPath:selectedIndexPath animated:animated notifyDelegate:NO];
+        return;
+    }
     [self selectItemAtIndexPath:indexPath animated:animated scrollPosition:scrollPosition notifyDelegate:NO];
 }
 
@@ -1196,12 +1235,7 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
             return NO;
         }
 
-        // if multiple selection or not unhighlighting a selected item we don't perform any op
-        if (highlightedCell.highlighted && [_indexPathsForSelectedItems containsObject:indexPath]) {
-            highlightedCell.highlighted = YES;
-        }else {
-            highlightedCell.highlighted = NO;
-        }
+        highlightedCell.highlighted = NO;
 
         [_indexPathsForHighlightedItems removeObject:indexPath];
 
@@ -1222,15 +1256,6 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 }
 
 - (void)deleteSections:(NSIndexSet *)sections {
-    // First delete all items
-    NSMutableArray *paths = [NSMutableArray new];
-    [sections enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
-        for (int i = 0; i < [self numberOfItemsInSection:(NSInteger)idx]; ++i) {
-            [paths addObject:[NSIndexPath indexPathForRow:i inSection:(NSInteger)idx]];
-        }
-    }];
-    [self deleteItemsAtIndexPaths:paths];
-    // Then delete the section.
     [self updateSections:sections updateAction:PSTCollectionUpdateActionDelete];
 }
 
@@ -1239,15 +1264,8 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 }
 
 - (void)moveSection:(NSInteger)section toSection:(NSInteger)newSection {
-    NSMutableArray *moveUpdateItems = [self arrayForUpdateAction:PSTCollectionUpdateActionMove];
-    [moveUpdateItems addObject:
-            [[PSTCollectionViewUpdateItem alloc] initWithInitialIndexPath:[NSIndexPath indexPathForRow:NSNotFound inSection:section]
-                    finalIndexPath:[NSIndexPath indexPathForRow:NSNotFound inSection:newSection]
-                    updateAction:PSTCollectionUpdateActionMove]];
-    if (!_collectionViewFlags.updating) {
-        [self setupCellAnimations];
-        [self endItemAnimations];
-    }
+    [self addUpdateItems:@[[[PSTCollectionViewUpdateItem alloc] initWithOldIndexPath:[NSIndexPath indexPathForRow:NSNotFound inSection:section]
+            newIndexPath:[NSIndexPath indexPathForRow:NSNotFound inSection:newSection]]] updateAction:PSTCollectionUpdateActionMove];
 }
 
 - (void)insertItemsAtIndexPaths:(NSArray *)indexPaths {
@@ -1256,7 +1274,6 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 
 - (void)deleteItemsAtIndexPaths:(NSArray *)indexPaths {
     [self updateRowsAtIndexPaths:indexPaths updateAction:PSTCollectionUpdateActionDelete];
-
 }
 
 - (void)reloadItemsAtIndexPaths:(NSArray *)indexPaths {
@@ -1264,26 +1281,24 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 }
 
 - (void)moveItemAtIndexPath:(NSIndexPath *)indexPath toIndexPath:(NSIndexPath *)newIndexPath {
-    NSMutableArray *moveUpdateItems = [self arrayForUpdateAction:PSTCollectionUpdateActionMove];
-    [moveUpdateItems addObject:
-            [[PSTCollectionViewUpdateItem alloc] initWithInitialIndexPath:indexPath
-                    finalIndexPath:newIndexPath
-                    updateAction:PSTCollectionUpdateActionMove]];
-    if (!_collectionViewFlags.updating) {
-        [self setupCellAnimations];
-        [self endItemAnimations];
-    }
+    [self addUpdateItems:@[[[PSTCollectionViewUpdateItem alloc] initWithOldIndexPath:indexPath newIndexPath:newIndexPath]]
+            updateAction:PSTCollectionUpdateActionMove];
 }
 
 - (void)performBatchUpdates:(void (^)(void))updates completion:(void (^)(BOOL finished))completion {
-    [self setupCellAnimations];
+    // Nestable: an inner batch only contributes its operations and completion to the outermost one.
+    const BOOL outermost = _batchDepth == 0;
+    if (outermost) [self setupCellAnimations];
 
+    _batchDepth++;
     if (updates) updates();
-    // Each update owns its completion: a second performBatchUpdates:completion: issued while the
-    // first is still animating must not replace (and so lose) the first one's handler.
-    _updateCompletionHandler = completion;
+    _batchDepth--;
 
-    [self endItemAnimations];
+    if (completion) {
+        if (!_updateCompletionHandlers) _updateCompletionHandlers = [NSMutableArray array];
+        [_updateCompletionHandlers addObject:[completion copy]];
+    }
+    if (outermost) [self endItemAnimations];
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -1300,259 +1315,169 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
     }
 }
 
-- (void)setCollectionViewLayout:(PSTCollectionViewLayout *)layout animated:(BOOL)animated {
-    if (layout == _layout) return;
+- (void)setCollectionViewLayout:(PSTCollectionViewLayout *)layout {
+    [self setCollectionViewLayout:layout animated:NO completion:nil];
+}
 
-    // not sure it was it original code, but here this prevents crash
-    // in case we switch layout before previous one was initially loaded
+- (void)setCollectionViewLayout:(PSTCollectionViewLayout *)layout animated:(BOOL)animated {
+    [self setCollectionViewLayout:layout animated:animated completion:nil];
+}
+
+- (void)setCollectionViewLayout:(PSTCollectionViewLayout *)layout animated:(BOOL)animated completion:(void (^)(BOOL finished))completion {
+    if (layout == _layout) {
+        if (completion) completion(YES);
+        return;
+    }
+    _pstVisibleViewsMatchAttributes = NO;
+
+    // Nothing is on screen yet (or can be): the next layout pass starts from the new layout.
     if (CGRectIsEmpty(self.bounds) || !_collectionViewFlags.doneFirstLayout) {
         _layout.collectionView = nil;
-        _collectionViewData = [[PSTCollectionViewData alloc] initWithCollectionView:self layout:layout];
-        layout.collectionView = self;
         _layout = layout;
-
-        // originally the use method
-        // _setNeedsVisibleCellsUpdate:withLayoutAttributes:
-        // here with CellsUpdate set to YES and LayoutAttributes parameter set to NO
-        // inside this method probably some flags are set and finally
-        // setNeedsDisplay is called
-
-        _collectionViewFlags.scheduledUpdateVisibleCells = YES;
-        _collectionViewFlags.scheduledUpdateVisibleCellLayoutAttributes = NO;
-        _pstVisibleViewsMatchAttributes = NO;
-        [self setNeedsDisplay];
+        layout.collectionView = self;
+        _collectionViewData = [[PSTCollectionViewData alloc] initWithCollectionView:self layout:layout];
+        [self setNeedsLayout];
+        if (completion) completion(YES);
+        return;
     }
-    else {
-        _pstVisibleViewsMatchAttributes = NO;
 
-        layout.collectionView = self;
+    PSTCollectionViewLayout *oldLayout = _layout;
+    PSTCollectionViewData *oldData = _collectionViewData;
+    [oldLayout prepareForTransitionToLayout:layout];
+    layout.collectionView = self;
+    _layout = layout;
+    [layout prepareForTransitionFromLayout:oldLayout];
+    _collectionViewData = [[PSTCollectionViewData alloc] initWithCollectionView:self layout:layout];
+    [_collectionViewData prepareToLoadData];
 
-        _layout.collectionView = nil;
-        _layout = layout;
+    // A selected item stays in front of the others while they cross.
+    for (NSIndexPath *indexPath in _indexPathsForSelectedItems) {
+        UIView *selectedCell = [self cellForItemAtIndexPath:indexPath];
+        if (selectedCell) [self bringSubviewToFront:selectedCell];
+    }
 
-        _collectionViewData = [[PSTCollectionViewData alloc] initWithCollectionView:self layout:layout];
-        [_collectionViewData prepareToLoadData];
+    const CGSize contentSize = [_collectionViewData collectionViewContentRect].size;
+    const CGPoint targetOffset = [self targetContentOffsetForLayout:layout contentSize:contentSize];
+    const CGRect targetBounds = {targetOffset, self.bounds.size};
+    NSMutableDictionary *newAttributesByKey = [NSMutableDictionary dictionary]; // for every view involved
+    NSMutableSet *remainingKeys = [NSMutableSet set];
 
-        NSArray *previouslySelectedIndexPaths = [self indexPathsForSelectedItems];
-        NSMutableSet *selectedCellKeys = [NSMutableSet setWithCapacity:previouslySelectedIndexPaths.count];
+    // Views that come on screen start where the old layout had them.
+    for (PSTCollectionViewLayoutAttributes *attributes in [_collectionViewData layoutAttributesForElementsInRect:targetBounds]) {
+        if (attributes.isHidden) continue;
+        PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:attributes];
+        [remainingKeys addObject:key];
+        [newAttributesByKey setObject:attributes forKey:key];
+        PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached]++;
+        if ([_allVisibleViewsDict objectForKey:key]) continue;
 
-        for (NSIndexPath *indexPath in previouslySelectedIndexPaths) {
-            [selectedCellKeys addObject:[PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:indexPath]];
-        }
-
-        NSArray *previouslyVisibleItemsKeys = [_allVisibleViewsDict allKeys];
-        NSSet *previouslyVisibleItemsKeysSet = [NSSet setWithArray:previouslyVisibleItemsKeys];
-        NSMutableSet *previouslyVisibleItemsKeysSetMutable = [NSMutableSet setWithArray:previouslyVisibleItemsKeys];
-
-        if ([selectedCellKeys intersectsSet:selectedCellKeys]) {
-            [previouslyVisibleItemsKeysSetMutable intersectSet:previouslyVisibleItemsKeysSetMutable];
-        }
-
-        [self bringSubviewToFront:[_allVisibleViewsDict objectForKey:[previouslyVisibleItemsKeysSetMutable anyObject]]];
-
-        CGPoint targetOffset = self.contentOffset;
-        CGPoint centerPoint = CGPointMake(self.bounds.origin.x + self.bounds.size.width / 2.f,
-                self.bounds.origin.y + self.bounds.size.height / 2.f);
-        // Resolve the centre item once.  indexPathForItemAtPoint: performed the
-        // 1x1 scan and threw the attributes away, just to derive an identical
-        // attributes object again below; keep the attribute that the scan already
-        // returned instead.
-        CGRect centerRect = CGRectMake(centerPoint.x, centerPoint.y, 1.f, 1.f);
-        PSTCollectionViewLayoutAttributes *centerItemLayoutAttributes = [[layout layoutAttributesForElementsInRect:centerRect] lastObject];
-        NSIndexPath *centerItemIndexPath = centerItemLayoutAttributes.indexPath;
-
-        if (!centerItemIndexPath) {
-            NSArray *visibleItems = [self indexPathsForVisibleItems];
-            if (visibleItems.count > 0) {
-                centerItemIndexPath = [visibleItems objectAtIndex:visibleItems.count / 2];
-            }
-        }
-
-        if (centerItemIndexPath) {
-            PSTCollectionViewLayoutAttributes *layoutAttributes = centerItemLayoutAttributes;
-            if (!layoutAttributes) {
-                layoutAttributes = [layout layoutAttributesForItemAtIndexPath:centerItemIndexPath];
-            }
-            if (layoutAttributes) {
-                PSTCollectionViewScrollPosition scrollPosition = PSTCollectionViewScrollPositionCenteredVertically|PSTCollectionViewScrollPositionCenteredHorizontally;
-                CGRect targetRect = [self makeRect:layoutAttributes.frame toScrollPosition:scrollPosition];
-                targetOffset = CGPointMake(fmax(0.f, targetRect.origin.x), fmax(0.f, targetRect.origin.y));
-            }
-        }
-
-        CGRect newlyBounds = CGRectMake(targetOffset.x, targetOffset.y, self.bounds.size.width, self.bounds.size.height);
-        NSArray *newlyVisibleLayoutAttrs = [_collectionViewData layoutAttributesForElementsInRect:newlyBounds];
-
-        NSMutableDictionary *layoutInterchangeData = [NSMutableDictionary dictionaryWithCapacity:
-                newlyVisibleLayoutAttrs.count + previouslyVisibleItemsKeysSet.count];
-
-        NSMutableSet *newlyVisibleItemsKeys = [NSMutableSet set];
-        NSMutableDictionary *newlyVisibleAttrsByKey = [NSMutableDictionary dictionaryWithCapacity:previouslyVisibleItemsKeysSet.count];
-        for (PSTCollectionViewLayoutAttributes *attr in newlyVisibleLayoutAttrs) {
-            PSTCollectionViewItemKey *newKey = [PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:attr];
-            [newlyVisibleItemsKeys addObject:newKey];
-
-            // The second loop fills the interchange entry for every previously
-            // visible key (and used to overwrite the entry written here), so
-            // deriving prev/new attributes for those keys is pure duplicate work.
-            // Keep the already-fetched attribute for that loop instead.
-            if ([previouslyVisibleItemsKeysSet containsObject:newKey]) {
-                [newlyVisibleAttrsByKey setObject:attr forKey:newKey];
-                continue;
-            }
-
-            // This attribute already is the new layout's attribute for the key;
-            // the old code derived two more, value-identical copies by asking the
-            // same layout object again.  Use the fetched attribute for both
-            // animation endpoints (the second application becomes a no-op).
-            PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached]++;
-            PSTCollectionViewStatsCountersStorage[PSTStatLayoutAttributeDiffs]++;
-            [layoutInterchangeData setObject:@{@"previousLayoutInfos": attr, @"newLayoutInfos": attr} forKey:newKey];
-        }
-
-        for (PSTCollectionViewItemKey *key in previouslyVisibleItemsKeysSet) {
-            PSTCollectionViewLayoutAttributes *prevAttr = nil;
-            PSTCollectionViewLayoutAttributes *newAttr = nil;
-            PSTCollectionViewLayoutAttributes *alreadyFetchedAttrs = [newlyVisibleAttrsByKey objectForKey:key];
-
-            if (alreadyFetchedAttrs) {
-                // The old code derived two separate, value-identical attributes
-                // from the new layout for every key that stays visible.  Reuse the
-                // one fetched for the new bounds; the second application is then a
-                // no-op on the view (same pointer) and the final geometry is
-                // unchanged.
-                prevAttr = alreadyFetchedAttrs;
-                newAttr = alreadyFetchedAttrs;
-                PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached] += 2;
-            }
-            else if (key.type == PSTCollectionViewItemTypeDecorationView) {
-                PSTCollectionReusableView *decorView = [_allVisibleViewsDict objectForKey:key];
-                prevAttr = [self.collectionViewLayout layoutAttributesForDecorationViewOfKind:decorView.reuseIdentifier
-                        atIndexPath:key.indexPath];
-                newAttr = [layout layoutAttributesForDecorationViewOfKind:decorView.reuseIdentifier
-                        atIndexPath:key.indexPath];
-            }
-            else if (key.type == PSTCollectionViewItemTypeCell) {
-                prevAttr = [self.collectionViewLayout layoutAttributesForItemAtIndexPath:key.indexPath];
-                newAttr = [layout layoutAttributesForItemAtIndexPath:key.indexPath];
-            }
-            else if (key.type == PSTCollectionViewItemTypeSupplementaryView) {
-                PSTCollectionReusableView *suuplView = [_allVisibleViewsDict objectForKey:key];
-                prevAttr = [self.collectionViewLayout layoutAttributesForSupplementaryViewOfKind:suuplView.layoutAttributes.representedElementKind
-                        atIndexPath:key.indexPath];
-                newAttr = [layout layoutAttributesForSupplementaryViewOfKind:suuplView.layoutAttributes.representedElementKind
-                        atIndexPath:key.indexPath];
-            }
-
-            NSMutableDictionary *layoutInterchangeDataValue = [NSMutableDictionary dictionary];
-            if (prevAttr) [layoutInterchangeDataValue setObject:prevAttr forKey:@"previousLayoutInfos"];
-            if (newAttr) [layoutInterchangeDataValue setObject:newAttr forKey:@"newLayoutInfos"];
-            PSTCollectionViewStatsCountersStorage[PSTStatLayoutAttributeDiffs]++;
-            [layoutInterchangeData setObject:layoutInterchangeDataValue forKey:key];
-        }
-
-        for (PSTCollectionViewItemKey *key in [layoutInterchangeData keyEnumerator]) {
-            if (key.type == PSTCollectionViewItemTypeCell) {
-                PSTCollectionViewCell *cell = [_allVisibleViewsDict objectForKey:key];
-
-                if (!cell) {
-                    cell = [self createPreparedCellForItemAtIndexPath:key.indexPath
-                            withLayoutAttributes:[[layoutInterchangeData objectForKey:key] objectForKey:@"previousLayoutInfos"]];
-                    [_allVisibleViewsDict setObject:cell forKey:key];
-                    [self addControlledSubview:cell];
-                    [self pstNotifyWillDisplayView:cell forKey:key];
-                }
-                else [cell pstSetLayoutAttributes:[[layoutInterchangeData objectForKey:key] objectForKey:@"previousLayoutInfos"]];
-            }
-            else if (key.type == PSTCollectionViewItemTypeSupplementaryView) {
-                PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:key];
-                if (!view) {
-                    PSTCollectionViewLayoutAttributes *attrs = [[layoutInterchangeData objectForKey:key] objectForKey:@"previousLayoutInfos"];
-                    view = [self createPreparedSupplementaryViewForElementOfKind:attrs.representedElementKind
-                            atIndexPath:attrs.indexPath
-                            withLayoutAttributes:attrs];
-                    [_allVisibleViewsDict setObject:view forKey:key];
-                    [self addControlledSubview:view];
-                    [self pstNotifyWillDisplayView:view forKey:key];
-                }
-            }
-            else if (key.type == PSTCollectionViewItemTypeDecorationView) {
-                PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:key];
-                if (!view) {
-                    PSTCollectionViewLayoutAttributes *attrs = [[layoutInterchangeData objectForKey:key] objectForKey:@"previousLayoutInfos"];
-                    view = [self dequeueReusableOrCreateDecorationViewOfKind:attrs.representedElementKind forIndexPath:attrs.indexPath];
-                    [_allVisibleViewsDict setObject:view forKey:key];
-                    [self addControlledSubview:view];
-                }
-            }
-        };
-
-        CGRect contentRect = [_collectionViewData collectionViewContentRect];
-
-        void (^applyNewLayoutBlock)(void) = ^{
-            NSEnumerator *keys = [layoutInterchangeData keyEnumerator];
-            for (PSTCollectionViewItemKey *key in keys) {
-                // TODO: This is most likely not 100% the same time as in UICollectionView. Needs to be investigated.
-                PSTCollectionViewCell *cell = (PSTCollectionViewCell *)[_allVisibleViewsDict objectForKey:key];
-                [cell willTransitionFromLayout:_layout toLayout:layout];
-                [cell pstSetLayoutAttributes:[[layoutInterchangeData objectForKey:key] objectForKey:@"newLayoutInfos"]];
-                [cell didTransitionFromLayout:_layout toLayout:layout];
-            }
-        };
-
-        void (^freeUnusedViews)(void) = ^{
-            NSMutableSet *toRemove = [NSMutableSet set];
-            for (PSTCollectionViewItemKey *key in [_allVisibleViewsDict keyEnumerator]) {
-                if (![newlyVisibleItemsKeys containsObject:key]) {
-                    if (key.type == PSTCollectionViewItemTypeCell) {
-                        [self reuseCell:[_allVisibleViewsDict objectForKey:key]];
-                        [toRemove addObject:key];
-                    }
-                    else if (key.type == PSTCollectionViewItemTypeSupplementaryView) {
-                        [self reuseSupplementaryView:[_allVisibleViewsDict objectForKey:key]];
-                        [toRemove addObject:key];
-                    }
-                    else if (key.type == PSTCollectionViewItemTypeDecorationView) {
-                        [self reuseDecorationView:[_allVisibleViewsDict objectForKey:key]];
-                        [toRemove addObject:key];
-                    }
-                }
-            }
-
-            for (id key in toRemove)
-                [_allVisibleViewsDict removeObjectForKey:key];
-        };
-
+        PSTCollectionViewLayoutAttributes *start = nil;
         if (animated) {
-            [UIView animateWithDuration:.3 animations:^{
-                _collectionViewFlags.updatingLayout = YES;
-                self.contentOffset = targetOffset;
-                self.contentSize = contentRect.size;
-                applyNewLayoutBlock();
-            } completion:^(BOOL finished) {
-                freeUnusedViews();
-                _pstHasFloatingViews = [self pstVisibleViewsHaveFloatingViews];
-                _collectionViewFlags.updatingLayout = NO;
+            start = [self layoutAttributesForKey:key inLayout:oldLayout data:oldData];
+            if (!start) start = PSTFadedLayoutAttributes(attributes);
+        } else start = attributes;
+        PSTCollectionReusableView *view = nil;
+        if (key.type == PSTCollectionViewItemTypeCell) {
+            view = [self createPreparedCellForItemAtIndexPath:key.indexPath withLayoutAttributes:start];
+        } else if (key.type == PSTCollectionViewItemTypeSupplementaryView) {
+            view = [self createPreparedSupplementaryViewForElementOfKind:key.identifier atIndexPath:key.indexPath withLayoutAttributes:start];
+        } else {
+            view = [self dequeueReusableOrCreateDecorationViewOfKind:key.identifier forIndexPath:key.indexPath];
+        }
+        if (!view) continue;
+        [_allVisibleViewsDict setObject:view forKey:key];
+        [self addControlledSubview:view];
+        [self pstNotifyWillDisplayView:view forKey:key];
+    }
+    // Views that leave go where the new layout puts them, or fade out when it has no place for them.
+    for (PSTCollectionViewItemKey *key in [_allVisibleViewsDict keyEnumerator]) {
+        PSTCollectionViewStatsCountersStorage[PSTStatLayoutAttributeDiffs]++;
+        if ([newAttributesByKey objectForKey:key]) continue;
+        PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:key];
+        PSTCollectionViewLayoutAttributes *attributes = [self layoutAttributesForKey:key inLayout:layout data:_collectionViewData];
+        if (!attributes && view.layoutAttributes) attributes = PSTFadedLayoutAttributes(view.layoutAttributes);
+        if (attributes) [newAttributesByKey setObject:attributes forKey:key];
+    }
+    oldLayout.collectionView = nil;
 
-                // layout subviews for updating content offset or size while updating layout
-                if (!CGPointEqualToPoint(self.contentOffset, targetOffset)
-                        || !CGSizeEqualToSize(self.contentSize, contentRect.size)) {
-                    [self layoutSubviews];
-                }
-            }];
+    void (^applyNewLayout)(void) = ^{
+        _collectionViewFlags.updatingLayout = YES;
+        self.contentOffset = targetOffset;
+        self.contentSize = contentSize;
+        for (PSTCollectionViewItemKey *key in [newAttributesByKey keyEnumerator]) {
+            PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:key];
+            [view willTransitionFromLayout:oldLayout toLayout:layout];
+            [view pstSetLayoutAttributes:[newAttributesByKey objectForKey:key]];
+            [view didTransitionFromLayout:oldLayout toLayout:layout];
         }
-        else {
-            self.contentOffset = targetOffset;
-            self.contentSize = contentRect.size;
-            applyNewLayoutBlock();
-            freeUnusedViews();
-            _pstHasFloatingViews = [self pstVisibleViewsHaveFloatingViews];
+        [oldLayout finalizeLayoutTransition];
+        [layout finalizeLayoutTransition];
+    };
+    void (^finish)(BOOL) = ^(BOOL finished) {
+        if (_layout != layout) { // replaced while this animation ran: the later change owns the views now
+            if (completion) completion(finished);
+            return;
         }
+        for (PSTCollectionViewItemKey *key in [[newAttributesByKey allKeys] sortedArrayUsingComparator:PSTCompareItemKeys]) {
+            PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:key];
+            if (!view || [remainingKeys containsObject:key]) continue;
+            [_allVisibleViewsDict removeObjectForKey:key];
+            [self pstRetireView:view forKey:key];
+        }
+        _pstHasFloatingViews = [self pstVisibleViewsHaveFloatingViews];
+        _pstVisibleViewsMatchAttributes = NO;
+        _collectionViewFlags.updatingLayout = NO;
+        [self setNeedsLayout];
+        if (completion) completion(finished);
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:.3 animations:applyNewLayout completion:finish];
+    } else {
+        applyNewLayout();
+        finish(YES);
     }
 }
 
-- (void)setCollectionViewLayout:(PSTCollectionViewLayout *)layout {
-    [self setCollectionViewLayout:layout animated:NO];
+/// Attributes for a view another layout displays, or nil when `layout` (whose items are `data`) has no such element.
+- (PSTCollectionViewLayoutAttributes *)layoutAttributesForKey:(PSTCollectionViewItemKey *)key inLayout:(PSTCollectionViewLayout *)layout data:(PSTCollectionViewData *)data {
+    NSIndexPath *indexPath = key.indexPath;
+    switch (key.type) {
+        case PSTCollectionViewItemTypeCell:
+            // Layouts may assume the item exists.
+            if (indexPath.section >= [data numberOfSections] || indexPath.row >= [data numberOfItemsInSection:indexPath.section]) return nil;
+            return [layout layoutAttributesForItemAtIndexPath:indexPath];
+        case PSTCollectionViewItemTypeSupplementaryView: return [layout layoutAttributesForSupplementaryViewOfKind:key.identifier atIndexPath:indexPath];
+        case PSTCollectionViewItemTypeDecorationView: return [layout layoutAttributesForDecorationViewOfKind:key.identifier atIndexPath:indexPath];
+    }
+    return nil;
+}
+
+/// Where to scroll for a new layout: the item now at the centre of the bounds stays near it. The layout, and
+/// then the delegate, may choose another offset.
+- (CGPoint)targetContentOffsetForLayout:(PSTCollectionViewLayout *)layout contentSize:(CGSize)contentSize {
+    const CGRect bounds = self.bounds;
+    CGPoint offset = self.contentOffset;
+    CGRect centerRect = CGRectMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds), 1.f, 1.f);
+    PSTCollectionViewLayoutAttributes *centerAttributes = [[layout layoutAttributesForElementsInRect:centerRect] lastObject];
+    if (!centerAttributes) {
+        NSArray *visibleItems = [self indexPathsForVisibleItems];
+        if (visibleItems.count > 0) {
+            PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:[visibleItems objectAtIndex:visibleItems.count / 2]];
+            centerAttributes = [self layoutAttributesForKey:key inLayout:layout data:_collectionViewData];
+        }
+    }
+    if (centerAttributes) {
+        CGRect target = [self makeRect:centerAttributes.frame toScrollPosition:PSTCollectionViewScrollPositionCenteredVertically | PSTCollectionViewScrollPositionCenteredHorizontally];
+        const UIEdgeInsets inset = self.contentInset;
+        offset.x = MAX(0, MIN(target.origin.x, contentSize.width + inset.right - bounds.size.width));
+        offset.y = MAX(0, MIN(target.origin.y, contentSize.height + inset.bottom - bounds.size.height));
+    }
+    offset = [layout targetContentOffsetForProposedContentOffset:offset];
+    id<PSTCollectionViewDelegate> delegate = self.delegate;
+    if ([delegate respondsToSelector:@selector(collectionView:targetContentOffsetForProposedContentOffset:)])
+        offset = [delegate collectionView:self targetContentOffsetForProposedContentOffset:offset];
+    return offset;
 }
 
 - (id<PSTCollectionViewDelegate>)delegate {
@@ -1582,16 +1507,21 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
     //  Managing Actions for Cells
     _collectionViewFlags.delegateSupportsMenus = (unsigned int)[self.delegate respondsToSelector:@selector(collectionView:shouldShowMenuForItemAtIndexPath:)];
 
-    // These aren't present in the flags which is a little strange. Not adding them because that will mess with byte alignment which will affect cross compatibility.
-    // The flag names are guesses and are there for documentation purposes.
-    // _collectionViewFlags.delegateCanPerformActionForItemAtIndexPath = [self.delegate respondsToSelector:@selector(collectionView:canPerformAction:forItemAtIndexPath:withSender:)];
-    // _collectionViewFlags.delegatePerformActionForItemAtIndexPath    = [self.delegate respondsToSelector:@selector(collectionView:performAction:forItemAtIndexPath:withSender:)];
+    if (_collectionViewFlags.delegateSupportsMenus && !self.extVars.menuRecognizer) {
+        self.extVars.menuRecognizer = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(pstHandleMenuGesture:)];
+        self.extVars.menuRecognizer.delegate = self.extVars;
+        self.extVars.menuRecognizer.cancelsTouchesInView = NO; // -pstHandleMenuGesture: ends the highlight itself
+        [self addGestureRecognizer:self.extVars.menuRecognizer];
+    }
+    self.extVars.menuRecognizer.enabled = _collectionViewFlags.delegateSupportsMenus;
 }
 
 // Might be overkill since two are required and two are handled by PSTCollectionViewData leaving only one flag we actually need to check for
 - (void)setDataSource:(id<PSTCollectionViewDataSource>)dataSource {
     if (dataSource != _dataSource) {
         _dataSource = dataSource;
+        // An update is checked against the counts before it, which have to be this data source's.
+        if (!_collectionViewFlags.updating) _collectionViewData.itemCountsAreValid = NO;
 
         //  Getting Item and Section Metrics
         _collectionViewFlags.dataSourceNumberOfSections = (unsigned int)[_dataSource respondsToSelector:@selector(numberOfSectionsInCollectionView:)];
@@ -1656,7 +1586,14 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
 
 - (void)invalidateLayout {
     [self.collectionViewLayout invalidateLayout];
-    [self.collectionViewData invalidate]; // invalidate layout cache
+    [self pstInvalidateData]; // invalidate layout cache
+}
+
+/// Until a batch ends, the data is its state before the update: the data source may already have changed, so the
+/// counts must not be asked for again.
+- (void)pstInvalidateData {
+    if (_collectionViewFlags.updating) [_collectionViewData invalidateLayoutPreservingItemCounts];
+    else [_collectionViewData invalidate];
 }
 
 // update currently visible cells, fetches new cells if needed
@@ -1769,10 +1706,7 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
     // Retire views that left the rect before adding arrivals. UIKit's own retire
     // order is an unspecified hash order, so sort for a deterministic one.
     if (_pstVisibleItemKeysToRemoveScratch.count > 1)
-        [_pstVisibleItemKeysToRemoveScratch sortUsingComparator:^NSComparisonResult(PSTCollectionViewItemKey *x, PSTCollectionViewItemKey *y) {
-            if (x.type != y.type) return x.type < y.type ? NSOrderedAscending : NSOrderedDescending;
-            return [x.indexPath compare:y.indexPath];
-        }];
+        [_pstVisibleItemKeysToRemoveScratch sortUsingComparator:PSTCompareItemKeys];
     if (!_pstRetiredViewsScratch) { _pstRetiredViewsScratch = [NSMutableArray array]; _pstRetiredTypesScratch = [NSMutableArray array]; }
     else { [_pstRetiredViewsScratch removeAllObjects]; [_pstRetiredTypesScratch removeAllObjects]; }
     for (PSTCollectionViewItemKey *itemKey in _pstVisibleItemKeysToRemoveScratch) {
@@ -1783,18 +1717,7 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
             // pass that retired it.
             [_allVisibleViewsDict removeObjectForKey:itemKey];
             [reusableView pstSetHiddenForReuse:YES]; // delegates see the retiring view already hidden, as under UIKit
-            if (itemKey.type == PSTCollectionViewItemTypeCell) {
-                if (_collectionViewFlags.delegateDidEndDisplayingCell) {
-                    [self.delegate collectionView:self didEndDisplayingCell:(PSTCollectionViewCell *)reusableView forItemAtIndexPath:itemKey.indexPath];
-                }
-            }
-            else if (itemKey.type == PSTCollectionViewItemTypeSupplementaryView || itemKey.type == PSTCollectionViewItemTypeDecorationView) {
-                // UIKit routes retiring decorations through the reusable-view
-                // end-display callback too; the kind identifies the decoration.
-                if (_collectionViewFlags.delegateDidEndDisplayingSupplementaryView) {
-                    [self.delegate collectionView:self didEndDisplayingSupplementaryView:reusableView forElementOfKind:itemKey.identifier atIndexPath:itemKey.indexPath];
-                }
-            }
+            [self pstNotifyDidEndDisplayingView:reusableView forKey:itemKey];
             [_pstRetiredViewsScratch addObject:reusableView];
             [_pstRetiredTypesScratch addObject:@(itemKey.type)];
         }
@@ -1839,7 +1762,6 @@ static void PSTCollectionViewCommonSetup(PSTCollectionView *_self) {
         _pstDeferWillDisplayForFitting = YES;
         [self pstMeasureSelfSizingCells];   // fits first, then announces (see -pstNotifyWillDisplayView:)
     }
-    _pstDeferWillDisplayForFitting = NO;
     _pstDeferWillDisplayForFitting = NO;
     if (_pstPendingDisplayKeys.count) {   // views that never needed a fit are announced as usual
         NSMutableArray *rest = [NSMutableArray array];
@@ -2121,6 +2043,25 @@ enum { PSTSelfSizingAttemptsPerCell = 6, PSTSelfSizingMaxPasses = 256 };
     return (NSUInteger)ceil((screen.width * screen.height * 0.5) / area) + 1;
 }
 
+/// Hides a view that stopped being displayed, tells the delegate, and queues it for reuse.
+- (void)pstRetireView:(PSTCollectionReusableView *)view forKey:(PSTCollectionViewItemKey *)key {
+    [view pstSetHiddenForReuse:YES]; // stays attached until reused, as under UIKit
+    [self pstNotifyDidEndDisplayingView:view forKey:key];
+    if (key.type == PSTCollectionViewItemTypeCell) [self reuseCell:(PSTCollectionViewCell *)view];
+    else if (key.type == PSTCollectionViewItemTypeSupplementaryView) [self reuseSupplementaryView:view];
+    else [self reuseDecorationView:view];
+}
+
+/// UIKit routes retiring decorations through the reusable-view callback too; the kind identifies the decoration.
+- (void)pstNotifyDidEndDisplayingView:(PSTCollectionReusableView *)view forKey:(PSTCollectionViewItemKey *)key {
+    if (key.type == PSTCollectionViewItemTypeCell) {
+        if (_collectionViewFlags.delegateDidEndDisplayingCell)
+            [self.delegate collectionView:self didEndDisplayingCell:(PSTCollectionViewCell *)view forItemAtIndexPath:key.indexPath];
+    } else if (_collectionViewFlags.delegateDidEndDisplayingSupplementaryView) {
+        [self.delegate collectionView:self didEndDisplayingSupplementaryView:view forElementOfKind:key.identifier atIndexPath:key.indexPath];
+    }
+}
+
 // enqueue cell for reuse
 - (void)reuseCell:(PSTCollectionViewCell *)cell {
     [self queueReusableView:cell inQueue:_cellReuseQueues withIdentifier:cell.reuseIdentifier];
@@ -2230,6 +2171,10 @@ enum { PSTSelfSizingAttemptsPerCell = 6, PSTSelfSizingMaxPasses = 256 };
 
 - (void)resumeReloads {
     if (0 < _reloadingSuspendedCount) _reloadingSuspendedCount--;
+    if (_reloadingSuspendedCount == 0 && _collectionViewFlags.reloadSkippedDuringSuspension) {
+        _collectionViewFlags.reloadSkippedDuringSuspension = NO;
+        [self reloadData];
+    }
 }
 
 - (NSMutableArray *)arrayForUpdateAction:(PSTCollectionUpdateAction)updateAction {
@@ -2257,319 +2202,176 @@ enum { PSTSelfSizingAttemptsPerCell = 6, PSTSelfSizingMaxPasses = 256 };
     return updateActions;
 }
 
-- (void)prepareLayoutForUpdates {
-    NSMutableArray *array = [[NSMutableArray alloc] init];
-    [array addObjectsFromArray:[_originalDeleteItems sortedArrayUsingSelector:@selector(inverseCompareIndexPaths:)]];
-    [array addObjectsFromArray:[_originalInsertItems sortedArrayUsingSelector:@selector(compareIndexPaths:)]];
-    [array addObjectsFromArray:[_reloadItems sortedArrayUsingSelector:@selector(compareIndexPaths:)]];
-    [array addObjectsFromArray:[_moveItems sortedArrayUsingSelector:@selector(compareIndexPaths:)]];
-    [_layout prepareForCollectionViewUpdates:array];
+- (NSMutableSet *)indexPathsAfterUpdate:(NSSet *)indexPaths {
+    NSMutableSet *result = [NSMutableSet setWithCapacity:indexPaths.count];
+    for (NSIndexPath *indexPath in indexPaths) {
+        NSIndexPath *moved = [_update indexPathAfterUpdateForItemAtIndexPath:indexPath];
+        if (moved) [result addObject:moved];
+    }
+    return result;
 }
 
-- (void)updateWithItems:(NSArray *)items {
-    [self prepareLayoutForUpdates];
+/// The key under which a visible view continues to be displayed after the current update, or nil when it goes away.
+- (PSTCollectionViewItemKey *)keyAfterUpdate:(PSTCollectionViewItemKey *)key {
+    NSIndexPath *indexPath = key.indexPath;
+    if (key.type == PSTCollectionViewItemTypeCell) {
+        indexPath = [_update indexPathAfterUpdateForItemAtIndexPath:indexPath];
+    } else if (key.type == PSTCollectionViewItemTypeSupplementaryView && indexPath.section < _update.modelBefore.numberOfSections) {
+        // A supplementary view goes with its section. Layouts may use other index paths too: those stay as they are.
+        NSInteger section = [_update sectionAfterUpdateForSection:indexPath.section];
+        if (section == NSNotFound) indexPath = nil;
+        else if (section != indexPath.section) indexPath = [NSIndexPath indexPathForRow:indexPath.row inSection:section];
+    }
+    if (!indexPath || indexPath == key.indexPath) return indexPath ? key : nil;
+    PSTCollectionViewItemKey *newKey = [key copy];
+    newKey.indexPath = indexPath;
+    return newKey;
+}
 
-    NSMutableArray *animations = [[NSMutableArray alloc] init];
-    NSMutableDictionary *newAllVisibleView = [[NSMutableDictionary alloc] init];
-    // Dictionary lookup supplies keyed membership as well as the view, without
-    // allocating an allKeys array or maintaining a second hash table of the keys.
-    // The update machinery asks the layout for the same item/visible attributes
-    // repeatedly; fetch everything visible once and reuse it.
-    NSArray *allNewlyVisibleItems = [_layout layoutAttributesForElementsInRect:self.visibleBoundRects];
-    NSMutableDictionary *newlyVisibleAttrsByKey = [NSMutableDictionary dictionaryWithCapacity:allNewlyVisibleItems.count];
-    for (PSTCollectionViewLayoutAttributes *attributes in allNewlyVisibleItems) {
-        [newlyVisibleAttrsByKey setObject:attributes forKey:[PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:attributes]];
+- (PSTCollectionViewLayoutAttributes *)initialLayoutAttributesForAppearingKey:(PSTCollectionViewItemKey *)key {
+    switch (key.type) {
+        case PSTCollectionViewItemTypeCell: return [_layout initialLayoutAttributesForAppearingItemAtIndexPath:key.indexPath];
+        case PSTCollectionViewItemTypeSupplementaryView: return [_layout initialLayoutAttributesForAppearingSupplementaryElementOfKind:key.identifier atIndexPath:key.indexPath];
+        case PSTCollectionViewItemTypeDecorationView: return [_layout initialLayoutAttributesForAppearingDecorationElementOfKind:key.identifier atIndexPath:key.indexPath];
+    }
+    return nil;
+}
+
+- (PSTCollectionViewLayoutAttributes *)finalLayoutAttributesForDisappearingKey:(PSTCollectionViewItemKey *)key {
+    switch (key.type) {
+        case PSTCollectionViewItemTypeCell: return [_layout finalLayoutAttributesForDisappearingItemAtIndexPath:key.indexPath];
+        case PSTCollectionViewItemTypeSupplementaryView: return [_layout finalLayoutAttributesForDisappearingSupplementaryElementOfKind:key.identifier atIndexPath:key.indexPath];
+        case PSTCollectionViewItemTypeDecorationView: return [_layout finalLayoutAttributesForDisappearingDecorationElementOfKind:key.identifier atIndexPath:key.indexPath];
+    }
+    return nil;
+}
+
+/// Takes the visible views from the old model to the new one, for the operations in `updateItems`. Returns YES when
+/// that finished without an animation to wait for: the caller then owes the completions, once the update is over.
+- (BOOL)applyCurrentUpdateWithItems:(NSArray *)updateItems completions:(NSArray *)completions {
+    [_layout prepareForCollectionViewUpdates:updateItems];
+
+    // The selection belongs to the items, not to their index paths; deleted and reloaded items lose it.
+    _indexPathsForSelectedItems = [self indexPathsAfterUpdate:_indexPathsForSelectedItems];
+    _indexPathsForHighlightedItems = [self indexPathsAfterUpdate:_indexPathsForHighlightedItems];
+    // So does a touch in progress, or its end would leave the item highlighted.
+    NSIndexPath *touched = self.extVars.touchingIndexPath;
+    if (touched) {
+        const BOOL inside = [self.extVars.currentIndexPath isEqual:touched];
+        touched = [_update indexPathAfterUpdateForItemAtIndexPath:touched];
+        self.extVars.touchingIndexPath = touched;
+        self.extVars.currentIndexPath = inside ? touched : nil;
+        if (!touched) [self cellTouchCancelled];
     }
 
-    NSMutableDictionary *viewsToRemove = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-            [NSMutableArray array], @(PSTCollectionViewItemTypeCell),
-            [NSMutableArray array], @(PSTCollectionViewItemTypeDecorationView),
-            [NSMutableArray array], @(PSTCollectionViewItemTypeSupplementaryView), nil];
-    // Keys of those views, in the same order, so finishUpdate can tell the delegate which
-    // index path each one stopped displaying (UIKit sends didEndDisplaying when the
-    // delete animation completes, with the view already hidden).
-    NSMutableDictionary *keysToRemove = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-            [NSMutableArray array], @(PSTCollectionViewItemTypeCell),
-            [NSMutableArray array], @(PSTCollectionViewItemTypeDecorationView),
-            [NSMutableArray array], @(PSTCollectionViewItemTypeSupplementaryView), nil];
+    // The update asks for the same attributes repeatedly; fetch everything visible once and reuse it.
+    NSArray *visibleAttributes = [_layout layoutAttributesForElementsInRect:self.visibleBoundRects];
+    NSMutableDictionary *visibleAttributesByKey = [NSMutableDictionary dictionaryWithCapacity:visibleAttributes.count];
+    for (PSTCollectionViewLayoutAttributes *attributes in visibleAttributes)
+        [visibleAttributesByKey setObject:attributes forKey:[PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:attributes]];
 
-    for (PSTCollectionViewUpdateItem *updateItem in items) {
-        if (updateItem.isSectionOperation && updateItem.updateAction != PSTCollectionUpdateActionDelete) continue;
-        if (updateItem.isSectionOperation && updateItem.updateAction == PSTCollectionUpdateActionDelete) {
-            NSInteger numberOfBeforeSection = [(PSTCollectionViewData *)[_update objectForKey:@"oldModel"] numberOfItemsInSection:updateItem.indexPathBeforeUpdate.section];
-            for (NSInteger i = 0; i < numberOfBeforeSection; i++) {
-                NSIndexPath *indexPath = [NSIndexPath indexPathForRow:i inSection:updateItem.indexPathBeforeUpdate.section];
+    NSMutableArray *animations = [NSMutableArray array];
+    NSMutableDictionary *newVisibleViews = [NSMutableDictionary dictionary];
+    NSMutableDictionary *disappearingViews = [NSMutableDictionary dictionary]; // old key -> view
 
-                PSTCollectionViewLayoutAttributes *finalAttrs = [_layout finalLayoutAttributesForDisappearingItemAtIndexPath:indexPath];
-                PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:indexPath];
-                PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:key];
-                if (view) {
-                    PSTCollectionViewLayoutAttributes *startAttrs = view.layoutAttributes;
-
-                    if (!finalAttrs) {
-                        finalAttrs = [startAttrs copy];
-                        finalAttrs.alpha = 0;
-                    }
-                    [animations addObject:@{@"view" : view, @"previousLayoutInfos" : startAttrs, @"newLayoutInfos" : finalAttrs}];
-
-                    [_allVisibleViewsDict removeObjectForKey:key];
-
-                    [(NSMutableArray *)[viewsToRemove objectForKey:@(key.type)] addObject:view];
-                [(NSMutableArray *)[keysToRemove objectForKey:@(key.type)] addObject:key];
-                    [(NSMutableArray *)[keysToRemove objectForKey:@(key.type)] addObject:key];
-
-                }
-            }
-            continue;
-        }
-
-        if (updateItem.updateAction == PSTCollectionUpdateActionDelete) {
-            NSIndexPath *indexPath = updateItem.indexPathBeforeUpdate;
-
-            PSTCollectionViewLayoutAttributes *finalAttrs = [_layout finalLayoutAttributesForDisappearingItemAtIndexPath:indexPath];
-            PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:indexPath];
-            PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:key];
-            if (view) {
-                PSTCollectionViewLayoutAttributes *startAttrs = view.layoutAttributes;
-
-                if (!finalAttrs) {
-                    finalAttrs = [startAttrs copy];
-                    finalAttrs.alpha = 0;
-                }
-                [animations addObject:@{@"view" : view, @"previousLayoutInfos" : startAttrs, @"newLayoutInfos" : finalAttrs}];
-
-                [_allVisibleViewsDict removeObjectForKey:key];
-
-                [(NSMutableArray *)[viewsToRemove objectForKey:@(key.type)] addObject:view];
-                [(NSMutableArray *)[keysToRemove objectForKey:@(key.type)] addObject:key];
-
-            }
-        }
-        else if (updateItem.updateAction == PSTCollectionUpdateActionInsert) {
-            NSIndexPath *indexPath = updateItem.indexPathAfterUpdate;
-            PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:indexPath];
-            PSTCollectionViewLayoutAttributes *startAttrs = [_layout initialLayoutAttributesForAppearingItemAtIndexPath:indexPath];
-            PSTCollectionViewLayoutAttributes *finalAttrs = [newlyVisibleAttrsByKey objectForKey:key];
-            if (finalAttrs) {
-                PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached]++;
-            } else {
-                finalAttrs = [_layout layoutAttributesForItemAtIndexPath:indexPath];
-            }
-
-            CGRect startRect = startAttrs.frame;
-            CGRect finalRect = finalAttrs.frame;
-
-            // A nil startAttrs reads as CGRectZero, which touches the visible rect whenever the view
-            // is scrolled to the origin; an insert far outside the viewport would then be given a
-            // cell, a willDisplay and a data source request that UIKit does not make.
-            if ((startAttrs && CGRectIntersectsRect(self.visibleBoundRects, startRect)) || CGRectIntersectsRect(self.visibleBoundRects, finalRect)) {
-
-                if (!startAttrs) {
-                    startAttrs = [finalAttrs copy];
-                    startAttrs.alpha = 0;
-                }
-
-                PSTCollectionReusableView *view = [self createPreparedCellForItemAtIndexPath:indexPath
-                        withLayoutAttributes:startAttrs];
-                [self addControlledSubview:view];
-                [self pstNotifyWillDisplayView:view forKey:key];
-
-                [newAllVisibleView setObject:view forKey:key];
-                [animations addObject:@{@"view" : view, @"previousLayoutInfos" : startAttrs, @"newLayoutInfos" : finalAttrs}];
-            }
-        }
-        else if (updateItem.updateAction == PSTCollectionUpdateActionMove) {
-            NSIndexPath *indexPathBefore = updateItem.indexPathBeforeUpdate;
-            NSIndexPath *indexPathAfter = updateItem.indexPathAfterUpdate;
-
-            PSTCollectionViewItemKey *keyBefore = [PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:indexPathBefore];
-            PSTCollectionViewItemKey *keyAfter = [PSTCollectionViewItemKey collectionItemKeyForCellWithIndexPath:indexPathAfter];
-            PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:keyBefore];
-
-            PSTCollectionViewLayoutAttributes *startAttrs = nil;
-            PSTCollectionViewLayoutAttributes *finalAttrs = [newlyVisibleAttrsByKey objectForKey:keyAfter];
-            if (finalAttrs) {
-                PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached]++;
-            } else {
-                finalAttrs = [_layout layoutAttributesForItemAtIndexPath:indexPathAfter];
-            }
-
-            if (view) {
-                startAttrs = view.layoutAttributes;
-                [_allVisibleViewsDict removeObjectForKey:keyBefore];
-                [newAllVisibleView setObject:view forKey:keyAfter];
-            }
-            else {
-                startAttrs = [finalAttrs copy];
-                startAttrs.alpha = 0;
-                view = [self createPreparedCellForItemAtIndexPath:indexPathAfter withLayoutAttributes:startAttrs];
-                [self addControlledSubview:view];
-                [self pstNotifyWillDisplayView:view forKey:keyAfter];
-                [newAllVisibleView setObject:view forKey:keyAfter];
-            }
-
-            [animations addObject:@{@"view" : view, @"previousLayoutInfos" : startAttrs, @"newLayoutInfos" : finalAttrs}];
-        }
-    }
-
-    PSTCollectionViewData *oldModel = [_update objectForKey:@"oldModel"];
-    PSTCollectionViewData *newModel = [_update objectForKey:@"newModel"];
-    NSArray *oldToNewIndexMap = [_update objectForKey:@"oldToNewIndexMap"];
+    // Views that are on screen now: they move to their new place, or go away.
     for (PSTCollectionViewItemKey *key in [_allVisibleViewsDict keyEnumerator]) {
         PSTCollectionReusableView *view = [_allVisibleViewsDict objectForKey:key];
-
-        if (key.type == PSTCollectionViewItemTypeCell) {
-            NSUInteger oldGlobalIndex = [oldModel globalIndexForItemAtIndexPath:key.indexPath];
-            NSUInteger newGlobalIndex = NSNotFound;
-            if (NSNotFound != oldGlobalIndex && oldGlobalIndex < oldToNewIndexMap.count) {
-                newGlobalIndex = [[oldToNewIndexMap objectAtIndex:oldGlobalIndex] unsignedIntegerValue];
-            }
-            NSIndexPath *newIndexPath = newGlobalIndex == NSNotFound ? nil : [newModel indexPathForItemAtGlobalIndex:(int)newGlobalIndex];
-            // The visible dictionary key already is the old index path. Avoid a
-            // global-index round trip (prefix search plus NSIndexPath creation).
-            NSIndexPath *oldIndexPath = oldGlobalIndex == NSNotFound ? nil : key.indexPath;
-
-            if (newIndexPath) {
-                PSTCollectionViewLayoutAttributes *startAttrs = nil;
-                PSTCollectionViewLayoutAttributes *finalAttrs = nil;
-
-                startAttrs = [_layout initialLayoutAttributesForAppearingItemAtIndexPath:oldIndexPath];
-                PSTCollectionViewItemKey *newKey = [key copy];
-                [newKey setIndexPath:newIndexPath];
-                finalAttrs = [newlyVisibleAttrsByKey objectForKey:newKey];
-                if (finalAttrs) {
-                    PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached]++;
-                } else {
-                    finalAttrs = [_layout layoutAttributesForItemAtIndexPath:newIndexPath];
-                }
-
-                NSMutableDictionary *dic = [NSMutableDictionary dictionaryWithDictionary:@{@"view" : view}];
-                if (startAttrs) [dic setObject:startAttrs forKey:@"previousLayoutInfos"];
-                if (finalAttrs) [dic setObject:finalAttrs forKey:@"newLayoutInfos"];
-
-                [animations addObject:dic];
-                [newAllVisibleView setObject:view forKey:newKey];
-
-            }
-        }else if (key.type == PSTCollectionViewItemTypeSupplementaryView) {
-            PSTCollectionViewLayoutAttributes *startAttrs = nil;
-            PSTCollectionViewLayoutAttributes *finalAttrs = nil;
-
-            startAttrs = view.layoutAttributes;
-            finalAttrs = [_layout layoutAttributesForSupplementaryViewOfKind:view.layoutAttributes.representedElementKind atIndexPath:key.indexPath];
-
-            NSMutableDictionary *dic = [NSMutableDictionary dictionaryWithDictionary:@{@"view" : view}];
-            if (startAttrs) [dic setObject:startAttrs forKey:@"previousLayoutInfos"];
-            if (finalAttrs) [dic setObject:finalAttrs forKey:@"newLayoutInfos"];
-
-            [animations addObject:dic];
-            PSTCollectionViewItemKey *newKey = [key copy];
-            [newAllVisibleView setObject:view forKey:newKey];
-
+        PSTCollectionViewLayoutAttributes *start = view.layoutAttributes, *final = nil;
+        PSTCollectionViewItemKey *newKey = [self keyAfterUpdate:key];
+        if (newKey) {
+            final = [visibleAttributesByKey objectForKey:newKey];
+            if (final) PSTCollectionViewStatsCountersStorage[PSTStatItemDerivationsCached]++;
+            else final = [self layoutAttributesForKey:newKey inLayout:_layout data:_collectionViewData];
         }
+        if (final) {
+            PSTCollectionViewLayoutAttributes *initial = [self initialLayoutAttributesForAppearingKey:newKey];
+            if (initial) start = initial;
+            [newVisibleViews setObject:view forKey:newKey];
+        } else {
+            final = [self finalLayoutAttributesForDisappearingKey:key];
+            if (!final) final = PSTFadedLayoutAttributes(start);
+            [disappearingViews setObject:view forKey:key];
+        }
+        if (start && final) [animations addObject:@{@"view" : view, @"previousLayoutInfos" : start, @"newLayoutInfos" : final}];
     }
-    for (PSTCollectionViewLayoutAttributes *attrs in allNewlyVisibleItems) {
-        PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:attrs];
 
-        if (key.type == PSTCollectionViewItemTypeCell && ![newAllVisibleView objectForKey:key]) {
-            PSTCollectionViewLayoutAttributes *startAttrs =
-                    [_layout initialLayoutAttributesForAppearingItemAtIndexPath:attrs.indexPath];
+    // Items that come on screen: cells first, then the other kinds, as in -updateVisibleCellsNow:.
+    NSMutableSet *movedPaths = [NSMutableSet set];
+    for (PSTCollectionViewUpdateItem *item in updateItems)
+        if (item.updateAction == PSTCollectionUpdateActionMove) [movedPaths addObject:item.indexPathAfterUpdate];
+    for (int cells = 1; cells >= 0; cells--) {
+        for (PSTCollectionViewLayoutAttributes *final in visibleAttributes) {
+            if (final.isCell != (BOOL)cells || final.isHidden) continue;
+            PSTCollectionViewItemKey *key = [PSTCollectionViewItemKey collectionItemKeyForLayoutAttributes:final];
+            if ([newVisibleViews objectForKey:key]) continue;
 
-            PSTCollectionReusableView *view = [self createPreparedCellForItemAtIndexPath:attrs.indexPath
-                    withLayoutAttributes:startAttrs];
+            PSTCollectionViewLayoutAttributes *start = [self initialLayoutAttributesForAppearingKey:key];
+            if (!start) {
+                // An item the update merely shifted into view is already in place; anything else fades in.
+                BOOL shifted = cells && ![movedPaths containsObject:key.indexPath] && [_update indexPathBeforeUpdateForItemAtIndexPath:key.indexPath];
+                start = shifted ? final : PSTFadedLayoutAttributes(final);
+            }
+            PSTCollectionReusableView *view = nil;
+            if (cells) view = [self createPreparedCellForItemAtIndexPath:key.indexPath withLayoutAttributes:start];
+            else if (final.isSupplementaryView) view = [self createPreparedSupplementaryViewForElementOfKind:key.identifier atIndexPath:key.indexPath withLayoutAttributes:start];
+            else view = [self dequeueReusableOrCreateDecorationViewOfKind:key.identifier forIndexPath:key.indexPath];
+            if (!view) continue;
             [self addControlledSubview:view];
             [self pstNotifyWillDisplayView:view forKey:key];
-            [newAllVisibleView setObject:view forKey:key];
-
-            [animations addObject:@{@"view" : view, @"previousLayoutInfos" : startAttrs ? startAttrs : attrs, @"newLayoutInfos" : attrs}];
+            [newVisibleViews setObject:view forKey:key];
+            [animations addObject:@{@"view" : view, @"previousLayoutInfos" : start, @"newLayoutInfos" : final}];
         }
     }
 
-	//In here I think it doesn't need the animation but the transaction, it would cause some issue of display.
-	//I resolve the bug when user insert the new sections, the cell will display with a blink animation at the first operation.
-	//But I don't know why the next operation wouldn't reproduction in the pre version.
-    _allVisibleViewsDict = newAllVisibleView;
+    _allVisibleViewsDict = newVisibleViews;
     _pstVisibleViewsMatchAttributes = NO;
 
     // Starting state: applied without animation so every view begins exactly where the previous
     // layout (or the layout's initial/final appearing attributes) says it is.
     BOOL animationsWereEnabled = [UIView areAnimationsEnabled];
     [UIView setAnimationsEnabled:NO];
-    for (NSDictionary *animation in animations) {
-        PSTCollectionReusableView *view = [animation objectForKey:@"view"];
-        PSTCollectionViewLayoutAttributes *attr = [animation objectForKey:@"previousLayoutInfos"];
-        [view pstSetLayoutAttributes:attr];
-    };
+    for (NSDictionary *animation in animations)
+        [(PSTCollectionReusableView *)[animation objectForKey:@"view"] pstSetLayoutAttributes:[animation objectForKey:@"previousLayoutInfos"]];
     [UIView setAnimationsEnabled:animationsWereEnabled];
 
     _collectionViewFlags.updatingLayout = YES;
 
-    void (^updateCompletion)(BOOL) = _updateCompletionHandler;
-    _updateCompletionHandler = nil;
-    void (^finishUpdate)(void) = ^{
-        // Iterate through all the views that we are going to remove.
-        [viewsToRemove enumerateKeysAndObjectsUsingBlock:^(NSNumber *keyObj, NSArray *views, BOOL *stop) {
-            PSTCollectionViewItemType type = [keyObj unsignedIntegerValue];
-            NSArray *removedKeys = [keysToRemove objectForKey:keyObj];
-            // Report in ascending index-path order, as UIKit does; deletes are collected descending.
-            NSMutableArray *order = [NSMutableArray arrayWithCapacity:views.count];
-            for (NSUInteger i = 0; i < views.count; i++) [order addObject:@(i)];
-            if (removedKeys.count == views.count) {
-                [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
-                    return [[[removedKeys objectAtIndex:[a unsignedIntegerValue]] indexPath] compare:[[removedKeys objectAtIndex:[b unsignedIntegerValue]] indexPath]];
-                }];
-            }
-            for (NSNumber *orderedIndex in order) {
-                NSUInteger removedIndex = [orderedIndex unsignedIntegerValue];
-                PSTCollectionReusableView *view = [views objectAtIndex:removedIndex];
-                PSTCollectionViewItemKey *removedKey = removedIndex < removedKeys.count ? [removedKeys objectAtIndex:removedIndex] : nil;
-                [view pstSetHiddenForReuse:YES]; // retiring views are hidden when the delegate hears of it
-                if (removedKey && type == PSTCollectionViewItemTypeCell && _collectionViewFlags.delegateDidEndDisplayingCell) {
-                    [self.delegate collectionView:self didEndDisplayingCell:(PSTCollectionViewCell *)view forItemAtIndexPath:removedKey.indexPath];
-                } else if (removedKey && type != PSTCollectionViewItemTypeCell && _collectionViewFlags.delegateDidEndDisplayingSupplementaryView) {
-                    [self.delegate collectionView:self didEndDisplayingSupplementaryView:view forElementOfKind:removedKey.identifier atIndexPath:removedKey.indexPath];
-                }
-                if (type == PSTCollectionViewItemTypeCell) {
-                    [self reuseCell:(PSTCollectionViewCell *)view];
-                } else if (type == PSTCollectionViewItemTypeSupplementaryView) {
-                    [self reuseSupplementaryView:view];
-                } else if (type == PSTCollectionViewItemTypeDecorationView) {
-                    [self reuseDecorationView:view];
-                }
-            }
-        }];
+    PSTCollectionViewLayout *layout = _layout;
+    void (^applyFinalLayout)(void) = ^{
+        for (NSDictionary *animation in animations)
+            [(PSTCollectionReusableView *)[animation objectForKey:@"view"] pstSetLayoutAttributes:[animation objectForKey:@"newLayoutInfos"]];
+        [layout finalizeCollectionViewUpdates]; // inside the animation block, for layouts that move views of their own
+    };
+    __block BOOL applying = YES, finishedWhileApplying = NO;
+    void (^finishUpdate)(BOOL) = ^(BOOL finished) {
+        // UIKit reports a removed view when its animation ends, already hidden, in ascending index-path order.
+        NSArray *keys = [[disappearingViews allKeys] sortedArrayUsingComparator:PSTCompareItemKeys];
+        for (PSTCollectionViewItemKey *key in keys) [self pstRetireView:[disappearingViews objectForKey:key] forKey:key];
 
         _collectionViewFlags.updatingLayout = NO;
+        [self setNeedsLayout]; // views that ended outside the bounds retire in the next pass
 
-        if (updateCompletion) updateCompletion(YES);
+        if (applying) finishedWhileApplying = YES;
+        else for (void (^completion)(BOOL) in completions) completion(YES);
     };
 
     // UIKit's own collection view animates position/bounds/alpha/transform over 0.3 s (measured on
     // iOS 6.1.3 hardware). A view's backing layer only animates inside a UIView animation block, so a
     // bare CATransaction with duration 0 (the previous code) made every update snap.
-    if ([animations count] && animationsWereEnabled) {
+    if (animations.count && animationsWereEnabled) {
         [UIView animateWithDuration:0.3 * PSTSimulatorAnimationDragCoefficient()
                               delay:0
                             options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                         animations:^{
-                             for (NSDictionary *animation in animations) {
-                                 PSTCollectionReusableView *view = [animation objectForKey:@"view"];
-                                 PSTCollectionViewLayoutAttributes *attrs = [animation objectForKey:@"newLayoutInfos"];
-                                 [view pstSetLayoutAttributes:attrs];
-                             }
-                         }
-                         completion:^(BOOL finished) { finishUpdate(); }];
+                         animations:applyFinalLayout
+                         completion:finishUpdate];
     } else {
-        for (NSDictionary *animation in animations) {
-            PSTCollectionReusableView *view = [animation objectForKey:@"view"];
-            PSTCollectionViewLayoutAttributes *attrs = [animation objectForKey:@"newLayoutInfos"];
-            [view pstSetLayoutAttributes:attrs];
-        }
-        finishUpdate();
+        applyFinalLayout();
+        finishUpdate(YES);
     }
-	_pstHasFloatingViews = [self pstVisibleViewsHaveFloatingViews];
-
-    [_layout finalizeCollectionViewUpdates];
+    _pstHasFloatingViews = [self pstVisibleViewsHaveFloatingViews];
+    applying = NO;
+    return finishedWhileApplying;
 }
 
 - (void)setupCellAnimations {
@@ -2579,328 +2381,66 @@ enum { PSTSelfSizingAttemptsPerCell = 6, PSTSelfSizingMaxPasses = 256 };
 }
 
 - (void)endItemAnimations {
-    _updateCount++;
+    if (_collectionViewFlags.reloadSkippedDuringSuspension) {
+        // The batch asked for a reload, which replaces everything its other operations describe.
+        NSArray *completions = _updateCompletionHandlers;
+        _deleteItems = _insertItems = _moveItems = _reloadItems = _updateCompletionHandlers = nil;
+        _collectionViewFlags.updating = NO;
+        [self resumeReloads];
+        [self layoutIfNeeded];
+        for (void (^completion)(BOOL) in completions) completion(YES);
+        return;
+    }
+
     PSTCollectionViewData *oldCollectionViewData = _collectionViewData;
     _collectionViewData = [[PSTCollectionViewData alloc] initWithCollectionView:self layout:_layout];
 
     [_layout invalidateLayout];
     [_collectionViewData prepareToLoadData];
 
-    NSMutableArray *someMutableArr1 = [[NSMutableArray alloc] init];
+    NSArray *deletes = [_deleteItems sortedArrayUsingSelector:@selector(inverseCompareIndexPaths:)];
+    NSArray *inserts = [_insertItems sortedArrayUsingSelector:@selector(compareIndexPaths:)];
+    NSArray *moves = _moveItems, *reloads = _reloadItems, *completions = _updateCompletionHandlers;
+    _deleteItems = _insertItems = _moveItems = _reloadItems = _updateCompletionHandlers = nil;
 
-    NSArray *removeUpdateItems = [[self arrayForUpdateAction:PSTCollectionUpdateActionDelete]
-            sortedArrayUsingSelector:@selector(inverseCompareIndexPaths:)];
+    _update = [[PSTCollectionViewUpdate alloc] initWithModelBefore:oldCollectionViewData modelAfter:_collectionViewData
+            deletes:deletes inserts:inserts moves:moves reloads:reloads];
 
-    NSArray *insertUpdateItems = [[self arrayForUpdateAction:PSTCollectionUpdateActionInsert]
-            sortedArrayUsingSelector:@selector(compareIndexPaths:)];
+    NSMutableArray *updateItems = [NSMutableArray array];
+    if (deletes) [updateItems addObjectsFromArray:deletes];
+    if (inserts) [updateItems addObjectsFromArray:inserts];
+    if (reloads) [updateItems addObjectsFromArray:reloads];
+    if (moves) [updateItems addObjectsFromArray:moves];
+    const BOOL finished = [self applyCurrentUpdateWithItems:updateItems completions:completions];
 
-    NSMutableArray *sortedMutableReloadItems = [[_reloadItems sortedArrayUsingSelector:@selector(compareIndexPaths:)] mutableCopy];
-    NSMutableArray *sortedMutableMoveItems = [[_moveItems sortedArrayUsingSelector:@selector(compareIndexPaths:)] mutableCopy];
-
-    _originalDeleteItems = [removeUpdateItems copy];
-    _originalInsertItems = [insertUpdateItems copy];
-
-    NSMutableArray *someMutableArr2 = [[NSMutableArray alloc] init];
-    NSMutableArray *someMutableArr3 = [[NSMutableArray alloc] init];
-    NSMutableDictionary *operations = [[NSMutableDictionary alloc] init];
-
-    for (PSTCollectionViewUpdateItem *updateItem in sortedMutableReloadItems) {
-        NSAssert(updateItem.indexPathBeforeUpdate.section < [oldCollectionViewData numberOfSections],
-        @"attempt to reload item (%@) that doesn't exist (there are only %ld sections before update)",
-        updateItem.indexPathBeforeUpdate, (long)[oldCollectionViewData numberOfSections]);
-
-        if (updateItem.indexPathBeforeUpdate.row != NSNotFound) {
-            NSAssert(updateItem.indexPathBeforeUpdate.row < [oldCollectionViewData numberOfItemsInSection:updateItem.indexPathBeforeUpdate.section],
-            @"attempt to reload item (%@) that doesn't exist (there are only %ld items in section %ld before update)",
-            updateItem.indexPathBeforeUpdate,
-            (long)[oldCollectionViewData numberOfItemsInSection:updateItem.indexPathBeforeUpdate.section],
-            (long)updateItem.indexPathBeforeUpdate.section);
-        }
-
-        [someMutableArr2 addObject:[[PSTCollectionViewUpdateItem alloc] initWithAction:PSTCollectionUpdateActionDelete
-                forIndexPath:updateItem.indexPathBeforeUpdate]];
-        [someMutableArr3 addObject:[[PSTCollectionViewUpdateItem alloc] initWithAction:PSTCollectionUpdateActionInsert
-                forIndexPath:updateItem.indexPathAfterUpdate]];
-    }
-
-    NSMutableArray *sortedDeletedMutableItems = [[_deleteItems sortedArrayUsingSelector:@selector(inverseCompareIndexPaths:)] mutableCopy];
-    NSMutableArray *sortedInsertMutableItems = [[_insertItems sortedArrayUsingSelector:@selector(compareIndexPaths:)] mutableCopy];
-
-    for (PSTCollectionViewUpdateItem *deleteItem in sortedDeletedMutableItems) {
-        if ([deleteItem isSectionOperation]) {
-            NSAssert(deleteItem.indexPathBeforeUpdate.section < [oldCollectionViewData numberOfSections],
-            @"attempt to delete section (%ld) that doesn't exist (there are only %ld sections before update)",
-            (long)deleteItem.indexPathBeforeUpdate.section,
-            (long)[oldCollectionViewData numberOfSections]);
-
-            for (PSTCollectionViewUpdateItem *moveItem in sortedMutableMoveItems) {
-                if (moveItem.indexPathBeforeUpdate.section == deleteItem.indexPathBeforeUpdate.section) {
-                    if (moveItem.isSectionOperation)
-                    NSAssert(NO, @"attempt to delete and move from the same section %ld", (long)deleteItem.indexPathBeforeUpdate.section);
-                    else
-                            NSAssert(NO, @"attempt to delete and move from the same section (%@)", moveItem.indexPathBeforeUpdate);
-                }
-            }
-        }else {
-            NSAssert(deleteItem.indexPathBeforeUpdate.section < [oldCollectionViewData numberOfSections],
-            @"attempt to delete item (%@) that doesn't exist (there are only %ld sections before update)",
-            deleteItem.indexPathBeforeUpdate,
-            (long)[oldCollectionViewData numberOfSections]);
-            NSAssert(deleteItem.indexPathBeforeUpdate.row < [oldCollectionViewData numberOfItemsInSection:deleteItem.indexPathBeforeUpdate.section],
-            @"attempt to delete item (%@) that doesn't exist (there are only %ld items in section%ld before update)",
-            deleteItem.indexPathBeforeUpdate,
-            (long)[oldCollectionViewData numberOfItemsInSection:deleteItem.indexPathBeforeUpdate.section],
-            (long)deleteItem.indexPathBeforeUpdate.section);
-
-            for (PSTCollectionViewUpdateItem *moveItem in sortedMutableMoveItems) {
-                NSAssert(![deleteItem.indexPathBeforeUpdate isEqual:moveItem.indexPathBeforeUpdate],
-                @"attempt to delete and move the same item (%@)", deleteItem.indexPathBeforeUpdate);
-            }
-
-            if (![operations objectForKey:@(deleteItem.indexPathBeforeUpdate.section)])
-                [operations setObject:[NSMutableDictionary dictionary] forKey:@(deleteItem.indexPathBeforeUpdate.section)];
-
-            [[operations objectForKey:@(deleteItem.indexPathBeforeUpdate.section)] setObject:@([[[operations objectForKey:@(deleteItem.indexPathBeforeUpdate.section)] objectForKey:@"deleted"] intValue] + 1) forKey:@"deleted"];
-        }
-    }
-
-    for (NSUInteger i = 0; i < sortedInsertMutableItems.count; i++) {
-        PSTCollectionViewUpdateItem *insertItem = [sortedInsertMutableItems objectAtIndex:i];
-        NSIndexPath *indexPath = insertItem.indexPathAfterUpdate;
-
-        BOOL sectionOperation = [insertItem isSectionOperation];
-        if (sectionOperation) {
-            NSAssert([indexPath section] < [_collectionViewData numberOfSections],
-            @"attempt to insert %ld but there are only %ld sections after update",
-            (long)[indexPath section], (long)[_collectionViewData numberOfSections]);
-
-            for (PSTCollectionViewUpdateItem *moveItem in sortedMutableMoveItems) {
-                if ([moveItem.indexPathAfterUpdate isEqual:indexPath]) {
-                    if (moveItem.isSectionOperation)
-                    NSAssert(NO, @"attempt to perform an insert and a move to the same section (%ld)", (long)indexPath.section);
-                }
-            }
-
-            NSUInteger j = i + 1;
-            while (j < sortedInsertMutableItems.count) {
-                PSTCollectionViewUpdateItem *nextInsertItem = [sortedInsertMutableItems objectAtIndex:j];
-
-                if (nextInsertItem.indexPathAfterUpdate.section == indexPath.section) {
-                    NSAssert(nextInsertItem.indexPathAfterUpdate.row < [_collectionViewData numberOfItemsInSection:indexPath.section],
-                    @"attempt to insert item %ld into section %ld, but there are only %ld items in section %ld after the update",
-                    (long)nextInsertItem.indexPathAfterUpdate.row,
-                    (long)indexPath.section,
-                    (long)[_collectionViewData numberOfItemsInSection:indexPath.section],
-                    (long)indexPath.section);
-                    [sortedInsertMutableItems removeObjectAtIndex:j];
-                }
-                else break;
-            }
-        }else {
-            NSAssert(indexPath.row < [_collectionViewData numberOfItemsInSection:indexPath.section],
-            @"attempt to insert item to (%@) but there are only %ld items in section %ld after update",
-            indexPath,
-            (long)[_collectionViewData numberOfItemsInSection:indexPath.section],
-            (long)indexPath.section);
-
-            if (![operations objectForKey:@(indexPath.section)])
-                [operations setObject:[NSMutableDictionary dictionary] forKey:@(indexPath.section)];
-
-            [[operations objectForKey:@(indexPath.section)] setObject:@([[[operations objectForKey:@(indexPath.section)] objectForKey:@"inserted"] intValue] + 1) forKey:@"inserted"];
-        }
-    }
-
-    for (PSTCollectionViewUpdateItem *sortedItem in sortedMutableMoveItems) {
-        if (sortedItem.isSectionOperation) {
-            NSAssert(sortedItem.indexPathBeforeUpdate.section < [oldCollectionViewData numberOfSections],
-            @"attempt to move section (%ld) that doesn't exist (%ld sections before update)",
-            (long)sortedItem.indexPathBeforeUpdate.section,
-            (long)[oldCollectionViewData numberOfSections]);
-            NSAssert(sortedItem.indexPathAfterUpdate.section < [_collectionViewData numberOfSections],
-            @"attempt to move section to %ld but there are only %ld sections after update",
-            (long)sortedItem.indexPathAfterUpdate.section,
-            (long)[_collectionViewData numberOfSections]);
-        }else {
-            NSAssert(sortedItem.indexPathBeforeUpdate.section < [oldCollectionViewData numberOfSections],
-            @"attempt to move item (%@) that doesn't exist (%ld sections before update)",
-            sortedItem, (long)[oldCollectionViewData numberOfSections]);
-            NSAssert(sortedItem.indexPathBeforeUpdate.row < [oldCollectionViewData numberOfItemsInSection:sortedItem.indexPathBeforeUpdate.section],
-            @"attempt to move item (%@) that doesn't exist (%ld items in section %ld before update)",
-            sortedItem,
-            (long)[oldCollectionViewData numberOfItemsInSection:sortedItem.indexPathBeforeUpdate.section],
-            (long)sortedItem.indexPathBeforeUpdate.section);
-
-            NSAssert(sortedItem.indexPathAfterUpdate.section < [_collectionViewData numberOfSections],
-            @"attempt to move item to (%@) but there are only %ld sections after update",
-            sortedItem.indexPathAfterUpdate,
-            (long)[_collectionViewData numberOfSections]);
-            NSAssert(sortedItem.indexPathAfterUpdate.row < [_collectionViewData numberOfItemsInSection:sortedItem.indexPathAfterUpdate.section],
-            @"attempt to move item to (%@) but there are only %ld items in section %ld after update",
-            sortedItem,
-            (long)[_collectionViewData numberOfItemsInSection:sortedItem.indexPathAfterUpdate.section],
-            (long)sortedItem.indexPathAfterUpdate.section);
-        }
-
-        if (![operations objectForKey:@(sortedItem.indexPathBeforeUpdate.section)])
-            [operations setObject:[NSMutableDictionary dictionary] forKey:@(sortedItem.indexPathBeforeUpdate.section)];
-        if (![operations objectForKey:@(sortedItem.indexPathAfterUpdate.section)])
-            [operations setObject:[NSMutableDictionary dictionary] forKey:@(sortedItem.indexPathAfterUpdate.section)];
-
-        [[operations objectForKey:@(sortedItem.indexPathBeforeUpdate.section)] setObject:@([[[operations objectForKey:@(sortedItem.indexPathBeforeUpdate.section)] objectForKey:@"movedOut"] intValue] + 1) forKey:@"movedOut"];
-
-        [[operations objectForKey:@(sortedItem.indexPathAfterUpdate.section)] setObject:@([[[operations objectForKey:@(sortedItem.indexPathAfterUpdate.section)] objectForKey:@"movedIn"] intValue] + 1) forKey:@"movedIn"];
-    }
-
-#if !defined  NS_BLOCK_ASSERTIONS
-    for (NSNumber *sectionKey in [operations keyEnumerator]) {
-        NSInteger section = [sectionKey integerValue];
-
-        NSInteger insertedCount = [[[operations objectForKey:sectionKey] objectForKey:@"inserted"] integerValue];
-        NSInteger deletedCount = [[[operations objectForKey:sectionKey] objectForKey:@"deleted"] integerValue];
-        NSInteger movedInCount = [[[operations objectForKey:sectionKey] objectForKey:@"movedIn"] integerValue];
-        NSInteger movedOutCount = [[[operations objectForKey:sectionKey] objectForKey:@"movedOut"] integerValue];
-
-        NSAssert([oldCollectionViewData numberOfItemsInSection:section] + insertedCount - deletedCount + movedInCount - movedOutCount ==
-                [_collectionViewData numberOfItemsInSection:section],
-        @"invalid update in section %ld: number of items after update (%ld) should be equal to the number of items before update (%ld) "\
-                 "plus count of inserted items (%ld), minus count of deleted items (%ld), plus count of items moved in (%ld), minus count of items moved out (%ld)",
-        (long)section,
-        (long)[_collectionViewData numberOfItemsInSection:section],
-        (long)[oldCollectionViewData numberOfItemsInSection:section],
-        (long)insertedCount, (long)deletedCount, (long)movedInCount, (long)movedOutCount);
-    }
-#endif
-
-    [someMutableArr2 addObjectsFromArray:sortedDeletedMutableItems];
-    [someMutableArr3 addObjectsFromArray:sortedInsertMutableItems];
-    [someMutableArr1 addObjectsFromArray:[someMutableArr2 sortedArrayUsingSelector:@selector(inverseCompareIndexPaths:)]];
-    [someMutableArr1 addObjectsFromArray:sortedMutableMoveItems];
-    [someMutableArr1 addObjectsFromArray:[someMutableArr3 sortedArrayUsingSelector:@selector(compareIndexPaths:)]];
-
-    NSMutableArray *layoutUpdateItems = [[NSMutableArray alloc] init];
-
-    [layoutUpdateItems addObjectsFromArray:sortedDeletedMutableItems];
-    [layoutUpdateItems addObjectsFromArray:sortedMutableMoveItems];
-    [layoutUpdateItems addObjectsFromArray:sortedInsertMutableItems];
-
-
-    NSMutableArray *newModel = [NSMutableArray array];
-    for (NSInteger i = 0; i < [oldCollectionViewData numberOfSections]; i++) {
-        NSInteger count = [oldCollectionViewData numberOfItemsInSection:i];
-        NSUInteger base = [oldCollectionViewData numberOfItemsBeforeSection:i];
-        NSMutableArray *sectionArr = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
-        // Global indexes are contiguous within a section. Avoid constructing an
-        // NSIndexPath and querying the section prefix again for every old item.
-        for (NSInteger j = 0; j < count; j++)
-            [sectionArr addObject:@(base + (NSUInteger)j)];
-        [newModel addObject:sectionArr];
-    }
-
-    for (PSTCollectionViewUpdateItem *updateItem in layoutUpdateItems) {
-        switch (updateItem.updateAction) {
-            case PSTCollectionUpdateActionDelete: {
-                if (updateItem.isSectionOperation) {
-                    // section updates are ignored anyway in animation code. If not commented, mixing rows and section deletion causes crash in else below
-                    // [newModel removeObjectAtIndex:updateItem.indexPathBeforeUpdate.section];
-                }else {
-                    [(NSMutableArray *)[newModel objectAtIndex:(NSUInteger)updateItem.indexPathBeforeUpdate.section]
-                            removeObjectAtIndex:(NSUInteger)updateItem.indexPathBeforeUpdate.row];
-                }
-            }
-                break;
-            case PSTCollectionUpdateActionInsert: {
-                if (updateItem.isSectionOperation) {
-                    [newModel insertObject:[[NSMutableArray alloc] init]
-                            atIndex:(NSUInteger)updateItem.indexPathAfterUpdate.section];
-                }else {
-                    [(NSMutableArray *)[newModel objectAtIndex:(NSUInteger)updateItem.indexPathAfterUpdate.section]
-                            insertObject:@(NSNotFound)
-                            atIndex:(NSUInteger)updateItem.indexPathAfterUpdate.row];
-                }
-            }
-                break;
-
-            case PSTCollectionUpdateActionMove: {
-                if (updateItem.isSectionOperation) {
-                    id section = [newModel objectAtIndex:(NSUInteger)updateItem.indexPathBeforeUpdate.section];
-                    [newModel insertObject:section atIndex:(NSUInteger)updateItem.indexPathAfterUpdate.section];
-                }
-                else {
-                    id object = @([oldCollectionViewData globalIndexForItemAtIndexPath:updateItem.indexPathBeforeUpdate]);
-                    [[newModel objectAtIndex:(NSUInteger)updateItem.indexPathBeforeUpdate.section] removeObject:object];
-                    [[newModel objectAtIndex:(NSUInteger)updateItem.indexPathAfterUpdate.section] insertObject:object
-                                                                            atIndex:(NSUInteger)updateItem.indexPathAfterUpdate.row];
-                }
-            }
-                break;
-            default: break;
-        }
-    }
-
-    NSMutableArray *oldToNewMap = [NSMutableArray arrayWithCapacity:(NSUInteger)[oldCollectionViewData numberOfItems]];
-    NSMutableArray *newToOldMap = [NSMutableArray arrayWithCapacity:(NSUInteger)[_collectionViewData numberOfItems]];
-
-    for (NSInteger i = 0; i < [oldCollectionViewData numberOfItems]; i++)
-        [oldToNewMap addObject:@(NSNotFound)];
-
-    for (NSInteger i = 0; i < [_collectionViewData numberOfItems]; i++)
-        [newToOldMap addObject:@(NSNotFound)];
-
-    for (NSUInteger i = 0; i < newModel.count; i++) {
-        NSMutableArray *section = [newModel objectAtIndex:i];
-        NSUInteger base = [_collectionViewData numberOfItemsBeforeSection:(NSInteger)i];
-        for (NSUInteger j = 0; j < section.count; j++) {
-            NSUInteger newGlobalIndex = base + j;
-            if ([[section objectAtIndex:j] integerValue] != NSNotFound)
-                [oldToNewMap replaceObjectAtIndex:[[section objectAtIndex:j] unsignedIntegerValue] withObject:@(newGlobalIndex)];
-            if (newGlobalIndex != NSNotFound)
-                [newToOldMap replaceObjectAtIndex:newGlobalIndex withObject:[section objectAtIndex:j]];
-        }
-    }
-
-    _update = @{@"oldModel" : oldCollectionViewData, @"newModel" : _collectionViewData, @"oldToNewIndexMap" : oldToNewMap, @"newToOldIndexMap" : newToOldMap};
-
-    [self updateWithItems:someMutableArr1];
-
-    _originalInsertItems = nil;
-    _originalDeleteItems = nil;
-    _insertItems = nil;
-    _deleteItems = nil;
-    _moveItems = nil;
-    _reloadItems = nil;
     _update = nil;
-    _updateCount--;
     _collectionViewFlags.updating = NO;
     [self resumeReloads];
+    // Only now, because a completion may start another update or reload.
+    if (finished) for (void (^completion)(BOOL) in completions) completion(YES);
+}
+
+/// Records operations; outside a batch they are applied at once.
+- (void)addUpdateItems:(NSArray *)items updateAction:(PSTCollectionUpdateAction)updateAction {
+    BOOL updating = _collectionViewFlags.updating;
+    if (!updating) [self setupCellAnimations];
+    [[self arrayForUpdateAction:updateAction] addObjectsFromArray:items];
+    if (!updating) [self endItemAnimations];
 }
 
 - (void)updateRowsAtIndexPaths:(NSArray *)indexPaths updateAction:(PSTCollectionUpdateAction)updateAction {
-    BOOL updating = _collectionViewFlags.updating;
-    if (!updating) [self setupCellAnimations];
-
-    NSMutableArray *array = [self arrayForUpdateAction:updateAction]; //returns appropriate empty array if not exists
-
-    for (NSIndexPath *indexPath in indexPaths) {
-        PSTCollectionViewUpdateItem *updateItem = [[PSTCollectionViewUpdateItem alloc] initWithAction:updateAction forIndexPath:indexPath];
-        [array addObject:updateItem];
-    }
-
-    if (!updating) [self endItemAnimations];
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:indexPaths.count];
+    for (NSIndexPath *indexPath in indexPaths)
+        [items addObject:[[PSTCollectionViewUpdateItem alloc] initWithAction:updateAction forIndexPath:indexPath]];
+    [self addUpdateItems:items updateAction:updateAction];
 }
 
-
 - (void)updateSections:(NSIndexSet *)sections updateAction:(PSTCollectionUpdateAction)updateAction {
-    BOOL updating = _collectionViewFlags.updating;
-    if (!updating) [self setupCellAnimations];
-
-    NSMutableArray *updateActions = [self arrayForUpdateAction:updateAction];
-
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:sections.count];
     [sections enumerateIndexesUsingBlock:^(NSUInteger section, BOOL *stop) {
-        PSTCollectionViewUpdateItem *updateItem = [[PSTCollectionViewUpdateItem alloc] initWithAction:updateAction forIndexPath:[NSIndexPath indexPathForRow:NSNotFound inSection:(NSInteger)section]];
-        [updateActions addObject:updateItem];
+        [items addObject:[[PSTCollectionViewUpdateItem alloc] initWithAction:updateAction forIndexPath:[NSIndexPath indexPathForRow:NSNotFound inSection:(NSInteger)section]]];
     }];
-
-    if (!updating) [self endItemAnimations];
+    [self addUpdateItems:items updateAction:updateAction];
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -2975,7 +2515,7 @@ static void PSTRegisterClasses() {
             long sizeDifference = (long)class_getInstanceSize(UIClass) - class_getInstanceSize(PSTClass);
             if (sizeDifference > 0) {
                 canOverwrite = NO;
-                NSLog(@"Warning! ivar size mismatch in %@ of %tu bytes - can't change the superclass.", PSTClass, sizeDifference);
+                NSLog(@"Warning! ivar size mismatch in %@ of %ld bytes - can't change the superclass.", PSTClass, sizeDifference);
             }
         } else {
             canOverwrite = NO;

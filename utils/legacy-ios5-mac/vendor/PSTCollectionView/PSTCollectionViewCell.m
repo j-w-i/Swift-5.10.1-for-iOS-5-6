@@ -8,6 +8,11 @@
 #import "PSTCollectionView.h"
 #import <objc/message.h>
 
+@interface PSTCollectionView (EditingMenu)
+- (BOOL)pstCanPerformAction:(SEL)action forCell:(PSTCollectionViewCell *)cell sender:(id)sender;
+- (void)pstPerformAction:(SEL)action forCell:(PSTCollectionViewCell *)cell sender:(id)sender;
+@end
+
 @interface PSTCollectionReusableView () {
     PSTCollectionViewLayoutAttributes *_layoutAttributes;
     NSString *_reuseIdentifier;
@@ -30,21 +35,11 @@
 ///////////////////////////////////////////////////////////////////////////////////////////
 #pragma mark - NSObject
 
-- (id)initWithFrame:(CGRect)frame {
-    if ((self = [super initWithFrame:frame])) {
-    }
-    return self;
-}
-
 - (id)initWithCoder:(NSCoder *)aDecoder {
     if ((self = [super initWithCoder:aDecoder])) {
         self.reuseIdentifier = [aDecoder decodeObjectForKey:@"UIReuseIdentifier"];
     }
     return self;
-}
-
-- (void)awakeFromNib {
-    self.reuseIdentifier = [self valueForKeyPath:@"reuseIdentifier"];
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -195,8 +190,6 @@
         unsigned int clearSelectionWhenMenuDisappears : 1;
         unsigned int waitingForSelectionAnimationHalfwayPoint : 1;
     }_collectionCellFlags;
-    BOOL _selected;
-    BOOL _highlighted;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -265,16 +258,18 @@
 - (void)setSelected:(BOOL)selected {
     _collectionCellFlags.selected = (unsigned int)selected;
     self.accessibilityTraits = selected ? UIAccessibilityTraitSelected : UIAccessibilityTraitNone;
-    [self updateBackgroundView:selected];
+    [self pstUpdateHighlightedAppearance];
 }
 
 // Cell highlighting only highlights the cell itself
 - (void)setHighlighted:(BOOL)highlighted {
     _collectionCellFlags.highlighted = (unsigned int)highlighted;
-    [self updateBackgroundView:highlighted];
+    [self pstUpdateHighlightedAppearance];
 }
 
-- (void)updateBackgroundView:(BOOL)highlight {
+// A cell looks highlighted while it is touched and while it is selected.
+- (void)pstUpdateHighlightedAppearance {
+    BOOL highlight = _collectionCellFlags.selected || _collectionCellFlags.highlighted;
     _selectedBackgroundView.alpha = highlight ? 1.0f : 0.0f;
     [self setHighlighted:highlight forViews:self.contentView.subviews];
 }
@@ -292,9 +287,30 @@
     }
 }
 
-- (void)menuGesture:(UILongPressGestureRecognizer *)recognizer {
-    NSLog(@"Not yet implemented: %@", NSStringFromSelector(_cmd));
+///////////////////////////////////////////////////////////////////////////////////////////
+#pragma mark - Editing menu
+
+// The collection view shows the menu over a cell, which is its first responder; the delegate answers for it.
+- (void)pstSetShowingMenu:(BOOL)showing {
+    _collectionCellFlags.showingMenu = (unsigned int)showing;
 }
+
+- (BOOL)canBecomeFirstResponder {
+    return _collectionCellFlags.showingMenu || [super canBecomeFirstResponder];
+}
+
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+    if (_collectionCellFlags.showingMenu)
+        return [self respondsToSelector:action] && [self.collectionView pstCanPerformAction:action forCell:self sender:sender];
+    // Without a menu the actions below do not exist, unless a subclass implements them itself.
+    if ((action == @selector(cut:) || action == @selector(copy:) || action == @selector(paste:)) &&
+        [self methodForSelector:action] == [PSTCollectionViewCell instanceMethodForSelector:action]) return NO;
+    return [super canPerformAction:action withSender:sender];
+}
+
+- (void)cut:(id)sender { [self.collectionView pstPerformAction:_cmd forCell:self sender:sender]; }
+- (void)copy:(id)sender { [self.collectionView pstPerformAction:_cmd forCell:self sender:sender]; }
+- (void)paste:(id)sender { [self.collectionView pstPerformAction:_cmd forCell:self sender:sender]; }
 
 - (void)setBackgroundView:(UIView *)backgroundView {
     if (_backgroundView != backgroundView) {
@@ -312,7 +328,7 @@
         _selectedBackgroundView = selectedBackgroundView;
         _selectedBackgroundView.frame = self.bounds;
         _selectedBackgroundView.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
-        _selectedBackgroundView.alpha = self.selected ? 1.0f : 0.0f;
+        _selectedBackgroundView.alpha = self.selected || self.highlighted ? 1.0f : 0.0f;
         if (_backgroundView) {
             [self insertSubview:_selectedBackgroundView aboveSubview:_backgroundView];
         }

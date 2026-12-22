@@ -199,7 +199,8 @@
 // geometry is bit-identical; it only avoids a row object, an item object and an array per item.
 - (void)pstComputePackedRowsWithDimension:(CGFloat)dimension spacing:(CGFloat)spacing sectionSize:(CGSize *)sectionSize {
     [self pstBreakPackedRowsWithDimension:dimension spacing:spacing];
-    [self pstLayOutPackedRowsFrom:0 to:self.indexOfImcompleteRow + 1 dimension:dimension spacing:spacing sectionSize:sectionSize];
+    // Not indexOfImcompleteRow + 1: that is 1 for an empty section, whose row tables hold nothing to lay out.
+    [self pstLayOutPackedRowsFrom:0 to:_packedRowCount dimension:dimension spacing:spacing sectionSize:sectionSize];
     _packedPrefixExtent = *sectionSize;
 }
 
@@ -538,7 +539,7 @@
         if (_packed) {
             [self pstComputePackedRowsWithDimension:dimension spacing:spacing sectionSize:&sectionSize];
             // A full build materialises every row; record it so on-demand materialisation is a no-op.
-            _packedLaidOutRows = self.indexOfImcompleteRow + 1;
+            _packedLaidOutRows = _packedRowCount;
         } else if (![self pstComputeFixedRowsWithDimension:dimension spacing:spacing sectionSize:&sectionSize]) {
             do {
                 BOOL finishCycle = itemIndex >= self.itemsCount;
@@ -650,36 +651,6 @@
     row.section = self;
     [_rows addObject:row];
     return row;
-}
-
-- (PSTGridLayoutSection *)snapshot {
-    PSTGridLayoutSection *snapshotSection = [PSTGridLayoutSection new];
-    snapshotSection.items = [self.items copy];
-    snapshotSection.rows = [self.items copy];
-    snapshotSection.verticalInterstice = self.verticalInterstice;
-    snapshotSection.horizontalInterstice = self.horizontalInterstice;
-    snapshotSection.sectionMargins = self.sectionMargins;
-    snapshotSection.frame = self.frame;
-    snapshotSection.headerFrame = self.headerFrame;
-    snapshotSection.footerFrame = self.footerFrame;
-    snapshotSection.headerDimension = self.headerDimension;
-    snapshotSection.footerDimension = self.footerDimension;
-    snapshotSection.layoutInfo = self.layoutInfo;
-    snapshotSection.rowAlignmentOptions = self.rowAlignmentOptions;
-    snapshotSection.fixedItemSize = self.fixedItemSize;
-    snapshotSection.itemSize = self.itemSize;
-    snapshotSection.itemsCount = self.itemsCount;
-    snapshotSection.otherMargin = self.otherMargin;
-    snapshotSection.beginMargin = self.beginMargin;
-    snapshotSection.endMargin = self.endMargin;
-    snapshotSection.actualGap = self.actualGap;
-    snapshotSection.lastRowBeginMargin = self.lastRowBeginMargin;
-    snapshotSection.lastRowEndMargin = self.lastRowEndMargin;
-    snapshotSection.lastRowActualGap = self.lastRowActualGap;
-    snapshotSection.lastRowIncomplete = self.lastRowIncomplete;
-    snapshotSection.itemsByRowCount = self.itemsByRowCount;
-    snapshotSection.indexOfImcompleteRow = self.indexOfImcompleteRow;
-    return snapshotSection;
 }
 
 - (NSInteger)itemsCount {

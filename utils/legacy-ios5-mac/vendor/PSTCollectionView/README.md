@@ -20,6 +20,8 @@ upstream commit is claimed: the source checkout did not record one.
 * `PST_TOOLCHAIN_RUNTIME` disables upstream `class_setSuperclass` forwarding
   entirely. Its constructor returns immediately when native UICollectionView
   already exists. This is the mode selected by the source builder.
+* `PSTCollectionViewUpdate` replaces the original bookkeeping of batch updates,
+  which failed for section deletes, moves and reloads.
 * Compiler declarations expose UIKit spelling with direct PST runtime names,
   preserving the real collection/cell/reusable-view/layout inheritance graph.
   PSUI wrappers are NOT the compiler's class identities.
@@ -74,11 +76,9 @@ no-op and native UIKit classes/methods are never replaced. The guarded NSIndexPa
 additions likewise preserve native implementations. Existing upstream PSUI
 wrappers remain in the sources but are not used as compiler class identities.
 
-The compatibility surface is the old PST/iOS 6 collection API, not contemporary
-collection/diffable/compositional-layout APIs. Retaining modern SDK declarations
-does not implement modern selectors in PST. Only backported/supported API may
-have availability relaxed by the importer. Formal protocol runtime identities
-remain PST-prefixed. Nib decoding, batch updates, custom layouts, subclassing,
-Swift casts and mixed native/PST objects still require real iOS 5/iOS 6 device
-validation. The copied historical `STATUS.md` describes UIKitCompatKit before
-toolchain integration, not the status of this compiler package.
+The surface is the iOS 6 collection API plus the later additions listed in
+`STATUS.md`; it does not include diffable data sources. Retaining modern SDK
+declarations does not implement modern selectors in PST. Only
+backported/supported API may have availability relaxed by the importer. Formal
+protocol runtime identities remain PST-prefixed. Nib decoding, Swift casts and
+mixed native/PST objects need validation on real iOS 5/iOS 6 devices.
