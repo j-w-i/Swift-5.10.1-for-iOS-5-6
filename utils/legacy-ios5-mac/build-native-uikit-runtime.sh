@@ -18,17 +18,19 @@ HERE="$(cd "$(dirname "$0")" && pwd -P)"
 [ ! -e "$OUT" ] || { echo "Refusing existing output: $OUT" >&2; exit 1; }
 case "$OUT" in /*) ;; *) echo 'Output must be absolute.' >&2; exit 64;; esac
 mkdir -p "$OUT"
+# llvm-nm beside the compiler reads every slice; the system nm only does on macOS.
+NM=${NM:-$(dirname -- "$CLANG")/llvm-nm}; [ -x "$NM" ] || NM=/usr/bin/nm
 "$CLANG" -target "$TARGET" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} -isysroot "$SDK" -O2 -g0 \
   -fobjc-arc -fno-modules -Werror=unguarded-availability \
   -ffile-prefix-map="$HERE"=legacy-ios5 \
   -c "$HERE/native-uikit-runtime/UIKitGlobals.m" -o "$OUT/UIKitGlobals.o"
 ZERO_AR_DATE=1 "$AR" rcs "$OUT/libswiftLegacyNativeUIKit.a" "$OUT/UIKitGlobals.o"
-python3 - "$OUT" "$HERE/native-uikit-runtime/UIKitGlobals.m" "$SDK" "$TARGET" "$ISET" <<'PY'
+python3 - "$OUT" "$HERE/native-uikit-runtime/UIKitGlobals.m" "$SDK" "$TARGET" "$ISET" "$NM" <<'PY'
 from pathlib import Path
 import hashlib,json,subprocess,sys
-out,source,sdk=map(Path,sys.argv[1:4]); target=sys.argv[4]; iset=sys.argv[5]
+out,source,sdk=map(Path,sys.argv[1:4]); target,iset,nm=sys.argv[4:7]
 archive=out/'libswiftLegacyNativeUIKit.a'
-symbols=subprocess.check_output(['/usr/bin/nm','-gU',str(archive)],text=True)
+symbols=subprocess.check_output([nm,'-gU',str(archive)],text=True)
 assert '_SwiftLegacyUIViewNoIntrinsicMetric' in symbols,symbols
 manifest={'schema':1,'target':target,'instructionSet':iset,'sdk':str(sdk),
           'sourceSHA256':hashlib.sha256(source.read_bytes()).hexdigest(),

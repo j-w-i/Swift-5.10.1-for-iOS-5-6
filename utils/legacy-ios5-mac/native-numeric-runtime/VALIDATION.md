@@ -6,7 +6,7 @@ Only this new source directory and the new sibling builder were added. Existing
 SDK scripts, installed toolchain, profile, application/packages, canonical Swift
 5.10 sources, and retained Swift 5.1 sources were not changed. All build/cache/
 test artifacts are under
-[/Users/jwalr/Developer/Neocord2-iOS5-Work/sdk-build/numeric](</Users/jwalr/Developer/Neocord2-iOS5-Work/sdk-build/numeric>).
+the validation work directory (`<work>` below).
 No install, project build, device run, or commit occurred.
 
 ## ARM source build and linkage
@@ -22,7 +22,7 @@ Inputs:
   `9ed87575b19ce3441c74d8271f2b6a9f9e7c2ae844f9947fa6067191f638c4c1`.
 
 The final source build is
-[armv7/build-manifest.json](</Users/jwalr/Developer/Neocord2-iOS5-Work/sdk-build/numeric/armv7/build-manifest.json>).
+`<work>/armv7/build-manifest.json`.
 It records exact tool/source/archive hashes. The archive's raw symbol audit
 finds exactly two public native definitions, once each:
 
@@ -39,7 +39,7 @@ functions or the audited libSystem set (`strtod_l`, `strtof_l`, `strlen`, errno,
 stack protector). There are no libc++ runtime imports. The symbol gate also
 rejects integration with a Core already defining either native entry.
 
-[Final link summary](</Users/jwalr/Developer/Neocord2-iOS5-Work/sdk-build/numeric/link/summary.txt>)
+Final link summary (`<work>/link/summary.txt`)
 and its recorded commands prove:
 
 1. The exact unchanged public `Double(String)` / `Float(String)` repro compiles
@@ -63,7 +63,7 @@ requalified by that fact. No full-runtime iOS 5 floor claim is made.
 
 ## Host semantic evidence
 
-[Host summary](</Users/jwalr/Developer/Neocord2-iOS5-Work/sdk-build/numeric/host-02/summary.txt>):
+Host summary (`<work>/host-02/summary.txt`):
 **1,524 Float/Double paired rows match exact canonical Swift 5.10 source at
 `-Onone`, and another 1,524 match at `-O`, bit-for-bit including NaNs.**
 The 127 inputs run in three full/sliced storage variants and four available
@@ -75,7 +75,7 @@ The independent reference is extracted at test time from unmodified canonical
 Swift 5.10.1 source, retaining the original C++ branches/signaling-NaN logic and
 Swift initializer body. Only type expansion, private test naming, and scoped
 pointer substitution are applied. See generated
-[canonical reference hashes](</Users/jwalr/Developer/Neocord2-iOS5-Work/sdk-build/numeric/host-02/canonical/source-manifest.json>).
+canonical reference hashes (`<work>/host-02/canonical/source-manifest.json`).
 These are same-host source equivalence tests, **not iOS device execution**.
 
 ### Actual native host reference identity and disclosed drift
@@ -88,7 +88,7 @@ A second reference calls the host's real native `Double(Substring)` /
   5.6.0. That link-time stub version is not the actually running runtime release.
 - Execution: macOS **27.0**, build **26A428**, x86_64 (Rosetta), system
   `/usr/lib/swift/libswiftCore.dylib`.
-- [Loaded-image record](</Users/jwalr/Developer/Neocord2-iOS5-Work/sdk-build/numeric/host-02/loaded-runtime-version.txt>):
+- Loaded-image record (`<work>/host-02/loaded-runtime-version.txt`):
   UUID **0DAE92D9-DEEE-353C-9B41-781EECACD199**; loaded dylib current version
   **0.0.0**. The exact Swift runtime release number is not exposed by that load
   command and is not guessed. The system Swift compiler separately reports 6.4;
@@ -109,7 +109,7 @@ locales. These are real differences, not hidden as NaN equality:
 | `snan(42)` | nil | signaling NaN with payload |
 | Five numeric/NaN prefixes ending in embedded NUL | accepted prefix | nil |
 
-[All native differences](</Users/jwalr/Developer/Neocord2-iOS5-Work/sdk-build/numeric/host-02/differences-O.txt>)
+All native differences (`<work>/host-02/differences-O.txt`)
 retain full bit patterns and input spelling. The default strict differential
 run correctly exits nonzero for newer-host drift. The reviewed run uses
 `ALLOW_NATIVE_DIFFERENCES=1`; canonical-source mismatch would still fail.

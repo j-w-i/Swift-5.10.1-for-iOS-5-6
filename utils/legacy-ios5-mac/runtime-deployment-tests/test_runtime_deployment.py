@@ -181,10 +181,16 @@ class MetadataTests(unittest.TestCase):
         self.assertFalse(self.audit(fat([(12, 9, thin(V7)),
                                        (checker.ARM64, 0, thin(cpu=checker.ARM64, subtype=0))]))["passed"])
 
-    def test_fat_armv7s_5_1_cannot_hide_behind_armv7_5(self):
-        result = self.audit(fat([(12, 9, thin()), (12, 11, thin(0x50100, subtype=11))]))
+    def test_fat_armv7s_floor_reported_but_not_gated(self):
+        # armv7s is built for the iOS 7 floor, so only the armv7 slice carries the iOS 5 promise.
+        result = self.audit(fat([(12, 9, thin()), (12, 11, thin(V7, subtype=11))]))
+        self.assertTrue(result["passed"])
+        self.assertEqual([(s["architecture"], s["minimum"]) for s in result["selected_slices"]],
+                         [("armv7", "5.0.0"), ("armv7s", "7.0.0")])
+
+    def test_fat_armv7_floor_not_hidden_by_armv7s(self):
+        result = self.audit(fat([(12, 9, thin(0x50100)), (12, 11, thin(subtype=11))]))
         self.assertFalse(result["passed"])
-        self.assertEqual(result["selected_slices"][1]["architecture"], "armv7s")
 
     def test_fat_no_baseline_armv7(self):
         self.reject(fat([(checker.ARM64, 0, thin(cpu=checker.ARM64, subtype=0))]), "no baseline")

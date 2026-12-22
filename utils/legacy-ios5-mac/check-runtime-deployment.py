@@ -13,7 +13,7 @@ Core, Darwin, ObjectiveC, CoreFoundation, not the full shipped-library closure.
 
 --toolchain selects ONLY usr/lib/swift_ios5/iphoneos, never usr/lib/swift.
 An explicit runtime directory is used literally, without discovery/fallback.
-Baseline ARMv7 is mandatory; co-shipped ARMv7s is checked too. ARM64 deployment
+Baseline ARMv7 is mandatory; co-shipped ARMv7s is reported, not gated. ARM64 deployment
 floors are irrelevant to this ARM32 gate. Synthetic self-tests are metadata
 fixtures only and are never presented as runtime products or execution proof.
 """

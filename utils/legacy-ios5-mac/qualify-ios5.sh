@@ -7,7 +7,7 @@
 #
 # What it does:
 #   1. installs out/swift-5.10.1-ios5.xctoolchain into <env>/Toolchains/5.10.1-ios5.xctoolchain
-#   2. runs the five qualification checks against that toolchain and preserves log + artifact evidence:
+#   2. runs the qualification checks against that toolchain and preserves log + artifact evidence:
 #        staticBuild        the build products are the assembled ones (compiler/driver hashes bound)
 #        abiClassMarking    check-class-marking.sh: legacy marker only with the iOS 5 flags
 #        ios5Archive        armv7 iOS 5.0 executable: LC_VERSION_MIN 5.0, LC_UNIXTHREAD, no LC_MAIN
@@ -156,7 +156,7 @@ ensure_log() { # file message
 }
 
 mkdir -p "$OUTPUT/logs"
-echo "== 1/5 static build products"
+echo "== 1/6 static build products"
 "$TC/usr/bin/swift-frontend" --version > "$OUTPUT/logs/static-build.txt" 2>&1 || die "swift-frontend --version failed"
 if [ -n "$BUILDLOG" ]; then cp "$BUILDLOG" "$OUTPUT/logs/compiler-515.log"; else cp "$OUTPUT/logs/static-build.txt" "$OUTPUT/logs/compiler-515.log"; fi
 echo "   $(head -1 "$OUTPUT/logs/static-build.txt")"
@@ -202,6 +202,12 @@ for n in Core Darwin ObjectiveC CoreFoundation Dispatch CoreGraphics CoreImage S
 done
 /usr/bin/python3 -B "${SELCHK[@]}" "${CORE_SET[@]}" "$RES/iphoneos/libswiftFoundation.dylib" \
   > "$OUTPUT/logs/ios5-selectors.log" 2>&1 || true
+# The exit status is ignored above because Foundation findings are informational, so a checker that
+# crashed must be caught here: every core library needs an explicit verdict line.
+for dylib in "${CORE_SET[@]}"; do
+  grep -qE "^(PASS|FAIL) $(basename "$dylib"):" "$OUTPUT/logs/ios5-selectors.log" \
+    || { tail -20 "$OUTPUT/logs/ios5-selectors.log" >&2; die "selector check gave no verdict for $(basename "$dylib")"; }
+done
 if grep -E '^FAIL libswift(Core|Darwin|ObjectiveC|CoreFoundation|Dispatch|CoreGraphics|CoreImage|SwiftOnoneSupport)\.dylib' \
      "$OUTPUT/logs/ios5-selectors.log" >&2; then
   die "runtime core sends a selector iOS 5.1.1 does not implement"

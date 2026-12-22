@@ -13,7 +13,7 @@
 set -euo pipefail
 ROOT="${LEGACY_BUILD_ROOT:?set LEGACY_BUILD_ROOT to a directory (created if missing)}"
 XC="${XCODE_13_4_1_DEVELOPER_DIR:?set XCODE_13_4_1_DEVELOPER_DIR to Xcode 13.4.1.app/Contents/Developer}"
-HERE="$(cd "$(dirname "$0")" && pwd -P)"; REPO="$(cd "$HERE/../.." && pwd -P)"
+HERE="$(cd "$(dirname "$0")" && pwd -P)"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"; SWIFT_JOBS="${SWIFT_JOBS:-$JOBS}"; export JOBS
 case "$ROOT" in *" "*) echo "LEGACY_BUILD_ROOT must not contain spaces (the LLVM/Swift build systems split it). An Xcode path with spaces is fine: it is cloned into the build root." >&2; exit 64;; esac
 mkdir -p "$ROOT"; ROOT="$(cd "$ROOT" && pwd -P)"
@@ -148,7 +148,6 @@ fetch515() {
   fi
   clone_commit "$LLVM515_REPO" "$LLVM515_COMMIT" "$P/llvm-project"
   [ -d "$P/cmark/.git" ] || git clone -q --depth 1 --branch "$CMARK515_REF" "$CMARK515_REPO" "$P/cmark"
-  for d in llvm clang compiler-rt; do :; done
   ln -sfn llvm-project/llvm "$P/llvm"; ln -sfn llvm-project/clang "$P/clang"; ln -sfn llvm-project/compiler-rt "$P/compiler-rt"
   ln -sfn llvm-project/libcxx "$P/libcxx"; ln -sfn llvm-project/libcxxabi "$P/libcxxabi"; ln -sfn llvm-project/lld "$P/lld"
   cp -R "$ROOT/tools/"* "$LEGACY_515_ROOT/tools/" 2>/dev/null || true
@@ -183,7 +182,7 @@ runtime515() { export LEGACY_515_ROOT="$ROOT/b515"; M="$LEGACY_515_ROOT/src/swif
 runtime515package() { # runtime-only 5.1.5 .xctoolchain for the iOS 6 guide route (compiler-rt atomics inside)
   bash "$HERE/package-runtime-515.sh"
 }
-qualify515() { # run the five iOS 5 qualification checks; publish the profile when the environment is known
+qualify515() { # run the iOS 5 qualification checks; publish the profile when the environment is known
   rm -rf "$ROOT/out/ios5-qualification"
   if [ -n "${LEGACY_ENVIRONMENT_ROOT:-}" ]; then
     LEGACY_BUILD_ROOT="$ROOT" bash "$HERE/qualify-ios5.sh" --environment-root "$LEGACY_ENVIRONMENT_ROOT"
@@ -273,8 +272,6 @@ overlays() { # prepare + build + link the rewritten overlays
 multiarch() {
   export LEGACY_515_ROOT="$ROOT/b515"   # set here too: a resumed run skips the stage that exports it
   [ -n "${EXTRA_ARCHS:-}" ] || { echo 'multiarch: EXTRA_ARCHS empty, nothing to do'; return 0; }
-  local base
-  base=$(dirname "$(dirname "$ROOT/build/swift/bin/swift-frontend")")/../bootstrap/probes/modules510/iphoneos 2>/dev/null || true
   # Complete armv7 dylib set to merge the other slices into: the seven overlays linked for armv7, the 5.10.1
   # legacy iOS 5.0 core/Darwin/SwiftOnoneSupport, and the 5.1.5-source base overlays.
   # The overlay stage already composed the complete armv7 runtime set (overlays + legacy core +

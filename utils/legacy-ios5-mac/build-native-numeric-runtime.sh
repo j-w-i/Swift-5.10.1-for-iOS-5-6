@@ -62,12 +62,12 @@ run swift "$SWIFTC" -O -parse-as-library -target "$TARGET" \
 run archive "$AR" rcs "$OUT/libswiftLegacyNativeNumeric.a" \
   "$OUT/objects/NativeNumeric.o" "$OUT/objects/NumericParsing.o"
 "${PYTHON:-python3}" "$SRC/tests/audit-archive.py" "$SRC" "$OUT" "$CORE"
-"${PYTHON:-python3}" - "$SRC" "$SDK" "$CLANG" "$AR" "$SWIFTC" "$RES" "$OUT" "$CORE" <<'PY'
-import hashlib, os,json,pathlib,subprocess,sys
-src,sdk,clang,ar,swiftc,res,out,core=map(pathlib.Path,sys.argv[1:])
+"${PYTHON:-python3}" - "$SRC" "$SDK" "$CLANG" "$AR" "$SWIFTC" "$RES" "$OUT" "$CORE" "$TARGET" "$ISET" <<'PY'
+import hashlib,json,pathlib,subprocess,sys
+src,sdk,clang,ar,swiftc,res,out,core=map(pathlib.Path,sys.argv[1:9]); target,iset=sys.argv[9:]
 h=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 manifest={
- 'target':os.environ.get('NUMERIC_TARGET','armv7-apple-ios5.0'),'instructionSetC':os.environ.get('NUMERIC_ISET','ARM'),'swiftOptimization':'-O',
+ 'target':target,'instructionSetC':iset,'swiftOptimization':'-O',
  'sdk':str(sdk),'resourceDir':str(res),'clang':str(clang),'ar':str(ar),'swiftc':str(swiftc),
  'clangVersion':subprocess.check_output([str(clang),'--version'],text=True),
  'swiftVersion':subprocess.check_output([str(swiftc),'--version'],text=True),

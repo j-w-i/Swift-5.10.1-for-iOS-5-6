@@ -16,8 +16,8 @@ for NAME in CoreAudio CoreMedia AVFoundation; do
   # The Swift 5.1 media overlay sources annotate APIs newer than the iOS 5 floor; the shipped armv7
   # media slices have always been built at that floor (LC_VERSION_MIN_IPHONEOS 5.0). The suppression
   # is confined to these three vendored overlays; project builds never enable it.
-  EXTRA_FLAGS=""
-  [ "$NAME" = AVFoundation ] && EXTRA_FLAGS="-disable-availability-checking"
+  EXTRA_FLAGS=()
+  [ "$NAME" = AVFoundation ] && EXTRA_FLAGS=(-disable-availability-checking)
   SRC="$SWIFT51/stdlib/public/Darwin/$NAME"
   [ -d "$SRC" ] || fail "missing overlay sources: $SRC"
   /usr/bin/arch -x86_64 "$SWIFT" -parse-as-library -module-name "$NAME" \
@@ -25,7 +25,7 @@ for NAME in CoreAudio CoreMedia AVFoundation; do
     -target armv7-apple-ios5.0 -sdk "$SDK" -resource-dir "$RES" \
     -swift-version 5 -O -enable-library-evolution -emit-object -o "$W/$NAME.o" \
     -I "$RES/shims" -I "$STAGE/probes/dispatch-shims" \
-    -Xcc -DOS_OBJECT_USE_OBJC=0 -Xcc -fmodules-cache-path="$STAGE/probes/cc-modcache-armv7-$NAME" $EXTRA_FLAGS \
+    -Xcc -DOS_OBJECT_USE_OBJC=0 -Xcc -fmodules-cache-path="$STAGE/probes/cc-modcache-armv7-$NAME" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
     "$SRC"/*.swift > "$OUT/log-$NAME.log" 2>&1 || { tail -20 "$OUT/log-$NAME.log" >&2; fail "$NAME compile"; }
 done
 [ -n "$RT" ] || fail "RT (armv7 runtime dir) required"
@@ -33,7 +33,7 @@ link() { # NAME DEPS...
   local NAME=$1; shift
   "$LINKER" -target armv7-apple-ios5.0 -isysroot "$SDK" -dynamiclib \
     -install_name "@rpath/libswift$NAME.dylib" -o "$RT/libswift$NAME.dylib" "$W/$NAME.o" \
-    -L"$RT" ${LIB_FLAGS[@]+"${LIB_FLAGS[@]}"} -L"$STAGE/probes/linked510-legacy" $* -lc++ -lswiftCompatibility50 -lswiftCompatibility51 -lswiftCompatibility56 \
+    -L"$RT" ${LIB_FLAGS[@]+"${LIB_FLAGS[@]}"} -L"$STAGE/probes/linked510-legacy" "$@" -lc++ -lswiftCompatibility50 -lswiftCompatibility51 -lswiftCompatibility56 \
     -Xlinker -U -Xlinker '__swift_FORCE_LOAD_$_swiftCoreMIDI' \
     -Xlinker -U -Xlinker '__swift_FORCE_LOAD_$_swiftUniformTypeIdentifiers' \
     -Xlinker -U -Xlinker '__swift_FORCE_LOAD_$_swiftsimd' \

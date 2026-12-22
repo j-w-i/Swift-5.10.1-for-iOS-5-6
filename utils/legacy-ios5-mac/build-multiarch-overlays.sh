@@ -25,7 +25,6 @@ SDK=${SDK:?set SDK to the iPhoneOS SDK used for every slice}
 SWIFT51_SOURCE=${SWIFT51_SOURCE:?set SWIFT51_SOURCE to a Swift 5.1 source checkout}
 EXTRA_ARCHS=${EXTRA_ARCHS:-"armv7s arm64"}
 BASELINE_ARCH=armv7
-BASELINE_DEPLOYMENT=5.0
 EXTRA_DEPLOYMENT=7.0
 
 [[ "$B" = /* && "$OUT" = /* && "$SDK" = /* && "$SWIFT51_SOURCE" = /* ]] || fail 'Use absolute paths.'
@@ -40,13 +39,11 @@ for tool in "$CLANG" "$AR" "$SWIFT"; do [ -x "$tool" ] || fail "Missing tool: $t
 
 STAGE=$(CDPATH= cd -- "$B/bootstrap" && pwd -P)   # resolve symlinks: clang bakes absolute cache paths into PCHs
 [ -d "$STAGE/probes" ] || fail 'Missing prepared overlay stage (bootstrap/probes).'
-LIBCXX="$($CLANG -print-resource-dir 2>/dev/null || true)"
 mkdir -p "$OUT"
 
 # Overlay modules the armv7 pipeline copied from the old runtime instead of building. Their sources
 # live in the Swift 5.1 checkout and they build per arch with the same recipe.
 SUPPLEMENTARY="ObjectiveC CoreFoundation AVFoundation CoreAudio CoreMedia"
-OVERLAYS="Dispatch CoreGraphics Foundation Metal QuartzCore CoreImage UIKit"
 
 for ARCH in $EXTRA_ARCHS; do
   RES="$B/build/ios-stdlib-$ARCH/lib/swift"
@@ -65,7 +62,7 @@ for ARCH in $EXTRA_ARCHS; do
     > "$OUT/log-$ARCH-foundation.log" 2>&1 || { tail -20 "$OUT/log-$ARCH-foundation.log" >&2; fail "$ARCH Foundation backports failed"; }
 
   echo "== $ARCH: overlays"
-    bash "$HERE/build-overlay-stage.sh" "$STAGE" "$SWIFT" "$SDK" "" "$ARCH" "$RES" \
+  bash "$HERE/build-overlay-stage.sh" "$STAGE" "$SWIFT" "$SDK" "" "$ARCH" "$RES" \
     > "$OUT/log-$ARCH-overlays.log" 2>&1 || { tail -20 "$OUT/log-$ARCH-overlays.log" >&2; fail "$ARCH overlays failed"; }
 
   echo "== $ARCH: supplementary overlays ($SUPPLEMENTARY)"

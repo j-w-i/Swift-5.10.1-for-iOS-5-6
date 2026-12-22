@@ -1,6 +1,6 @@
 # Runtime gate results (pipeline-built toolchain)
 
-Toolchain: built by `build-all.sh` in a clean root (`legacy-build-fix7`), all six iOS 5 qualification
+Toolchain: built by `build-all.sh` in a clean root, all six iOS 5 qualification
 checks passing, published as the environment profile.
 
 | Check | Result |
