@@ -151,3 +151,11 @@ paths:
 Run the device stress microbench with the variable set and capture stderr; the
 `legacy-bridge:` line printed at the first engine pass after each phase attributes
 the observed `activate`/`layout`/`deactivate` costs directly.
+
+## Objective-C runtime on a Linux host
+
+`run-runtime-host-tests.sh OBJC_CC OUT` runs `Runtime/*.m` against UIKit and CoreText stand-ins, and
+`run-stack-constraints-tests.sh` runs OAStackView against a small UIKit stand-in with the vendored CassowaryC as its
+solver. Both need a clang wrapper for GNUstep Foundation. They check this code against documented behaviour, not
+against UIKit: `run-direct-stack-tests.sh` and `run-native-parity.sh` remain the native comparisons.
+`run-linux-checks.sh`, three directories up, runs these and every other check that needs no Mac.

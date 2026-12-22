@@ -1,6 +1,6 @@
 #!/bin/bash
 # First-layout proposal for unmeasured self-sizing items: native iOS 27 simulator vs PST.
-# Only the first-layout probe is a gate; stepped scrolling is a known difference (see COLLECTION-VIEW.md).
+# Only the first-layout probe is a gate; stepped scrolling is a known difference (see COLLECTION-VIEW-LOG.md).
 set -euo pipefail
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P); SRC="$HERE/.."; SIM=${1:?sim uuid}
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/selfsizing-proposal.XXXXXX"); SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)

@@ -50,7 +50,7 @@ static inline BOOL CGRectContainsPoint(CGRect r, CGPoint p) {
     return !CGRectIsEmpty(r) && p.x >= r.origin.x && p.x < CGRectGetMaxX(r) && p.y >= r.origin.y && p.y < CGRectGetMaxY(r);
 }
 // Edges that merely touch do not intersect, but a rect with no extent on an axis does when it lies on the other's
-// edge: CoreGraphics reports CGRectZero as intersecting a rect at the origin (COLLECTION-VIEW.md, batch inserts).
+// edge: CoreGraphics reports CGRectZero as intersecting a rect at the origin (COLLECTION-VIEW-LOG.md, batch inserts).
 static inline BOOL HostSpansIntersect(CGFloat a, CGFloat aLength, CGFloat b, CGFloat bLength) {
     if (aLength == 0 || bLength == 0) return a <= b + bLength && b <= a + aLength;
     return a < b + bLength && b < a + aLength;

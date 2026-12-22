@@ -5,7 +5,7 @@ every `*.m` in this directory for armv7, and `link-overlay-stage.sh` force-loads
 `libswiftUIKit.dylib`. An app built with deployment target iOS 5 uses these classes under UIKit's names on every
 OS it runs on; a target of iOS 6 or later uses Apple's classes, with the gaps filled by
 `../UIKitBackports/Runtime/UICCollectionViewDisplay.m`. See `README.md` for the integration and
-`../../COLLECTION-VIEW.md` for measurements and their history.
+`../../COLLECTION-VIEW-LOG.md` for measurements and their history.
 
 `SNAPSHOT.json` describes the files as imported from UIKitCompatKit. No build or check compares the present files
 with it.

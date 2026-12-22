@@ -92,6 +92,15 @@ so the stable manifest URL
 describes the newest build. A repository workflow re-hashes the released assets and re-attaches the manifest
 whenever a release is published.
 
+## Checks without a Mac
+
+`utils/legacy-ios5-mac/run-linux-checks.sh` runs on Linux: it cross-compiles the Objective-C runtimes for armv7,
+armv7s and arm64 against the public theos iPhoneOS15.6 SDK, and runs the layout engine, Foundation, networking,
+collection, stack view and overlay tests on the host. `check-compiler-linux.py` runs the `legacy_ios5*` compiler
+tests with a Linux-hosted `swift-frontend`, and `check-overlays-linux.sh` compiles the standard library modules and
+all seven overlays with it. They prove this code's own logic and that it compiles; behaviour against Apple's
+frameworks still needs the simulator and device suites, and linking still needs `ld64`.
+
 ## Honest status
 - Verified: a complete fresh-clone, empty-build-root run of `build-all.sh` (see below), including the 5.10.1 iOS stdlib
   built from source; the resulting toolchain passes every iOS 5 qualification check.

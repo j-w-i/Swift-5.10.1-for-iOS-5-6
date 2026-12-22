@@ -8,11 +8,24 @@ version gating works.
 
 | Family | Native availability | Backport provides |
 |---|---|---|
-| Auto Layout | iOS 6 (constraints); `UILayoutGuide` iOS 9 | Cassowary-based engine, `NSLayoutConstraint` (incl. VFL), `UIView` constraint members and anchors, `NSLayoutConstraint.activate`/`deactivate`, `UILayoutGuide` (+ `addLayoutGuide`, `layoutMarginsGuide`) |
-| `UIStackView` | iOS 9 | stack view implementation with the documented iOS 9 API |
-| Refresh control | iOS 6 | `UIRefreshControl` and `UIScrollView.refreshControl` |
-| Compositional layout | iOS 13 | `UICollectionViewCompositionalLayout`(+`Configuration`), `NSCollectionLayout*` types, `NSDirectionalEdgeInsets`, orthogonal scrolling behaviour |
+| Auto Layout | iOS 6 (constraints); `UILayoutGuide` iOS 9 | Cassowary-based engine, `NSLayoutConstraint` (incl. VFL, margin and baseline attributes), `UIView` constraint members and anchors, `NSLayoutConstraint.activate`/`deactivate`, `UILayoutGuide` (+ `addLayoutGuide`, `layoutMarginsGuide`) |
+| `UIStackView` | iOS 9 | stack view implementation with the documented iOS 9 API, all five distributions |
+| Refresh control | iOS 6 | `UIRefreshControl`, `UIScrollView.refreshControl` and `UITableViewController.refreshControl` |
+| Compositional layout | iOS 13 | `UICollectionViewCompositionalLayout`(+`Configuration`), `NSCollectionLayout*` types, `NSDirectionalEdgeInsets`, orthogonal scrolling behaviour, `visibleItemsInvalidationHandler`, `environment.traitCollection` |
 | Appearance containment | iOS 9 (`+appearanceWhenContainedInInstancesOfClasses:`) | the array form on `UIView` and `UIBarItem`, forwarded to UIKit's own variadic `+appearanceWhenContainedIn:` (iOS 5), which Swift cannot call: same proxy objects, same validation. Up to 15 container classes. The trait-collection forms stay native |
+
+### Known gaps in these families
+
+* Auto Layout: `firstBaselineAnchor` is not usable on iOS 6 and 7, whose own constraint class lacks the attribute.
+  The system-spacing anchor constraints (iOS 11), `hasAmbiguousLayout` and the unsatisfiable-constraint log are
+  not implemented. A nib that contains constraints loads on iOS 5 only if the app has already used Auto Layout:
+  installing the engine from the nib loader would run it before the app has launched. Constraints owned by a table
+  or collection view stay installed when one of its subviews is removed; elsewhere they go with the view.
+* `UIStackView`: `isBaselineRelativeArrangement` has no effect on layout, a view hidden inside an animation
+  disappears at once, and custom spacing (iOS 11) stays unavailable.
+* Compositional layout: measured (estimated) sizes are forgotten when the layout is prepared again, for example after
+  item updates. See `vendor/CompositionalLayout/STATUS.md`.
+* Collection views: interactive reordering and interactive layout transitions are not implemented.
 
 ## Older API on legacy targets
 
