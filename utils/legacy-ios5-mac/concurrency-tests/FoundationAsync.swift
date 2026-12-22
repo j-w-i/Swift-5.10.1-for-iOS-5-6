@@ -2,7 +2,7 @@
 // FoundationAsync.swift - regression suite for the async Foundation adapters.
 //
 // Covers utils/legacy-ios5-mac/overlays/Foundation/ConcurrencyBackports.swift
-// (URLSession.data/bytes/download/upload, URL.lines, FileHandle.bytes,
+// (URLSession.data/bytes/download/upload, URL.lines/resourceBytes, FileHandle.bytes,
 // NotificationCenter.notifications) and the two legacy overlay fixes those
 // depend on: JSON top-level fragments in JSONDecoder and the URL path-building
 // methods (appendingPathComponent & friends).
@@ -205,6 +205,10 @@ private final class FixtureServer: @unchecked Sendable {
         case "/slow":
             respond(fd, status: 200, reason: "OK", contentType: "text/plain",
                     body: Array(FixtureServer.slowBody.utf8))
+        case "/ticks": // Endless; stops when the client goes away.
+            writeAll(fd, Array("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n".utf8))
+            var tick = 0
+            while writeAll(fd, Array("tick \(tick)\n".utf8)) { tick += 1; usleep(100_000) }
         case "/status404":
             respond(fd, status: 404, reason: "Not Found", contentType: "text/plain",
                     body: Array(FixtureServer.notFoundBody.utf8))
@@ -254,15 +258,17 @@ private final class FixtureServer: @unchecked Sendable {
         writeAll(fd, body)
     }
 
-    private func writeAll(_ fd: Int32, _ bytes: [UInt8]) {
+    @discardableResult
+    private func writeAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
         var offset = 0
         while offset < bytes.count {
             let n = bytes.withUnsafeBufferPointer { p in
                 Darwin.write(fd, p.baseAddress!.advanced(by: offset), bytes.count - offset)
             }
-            if n <= 0 { if errno == EINTR { continue }; return }
+            if n <= 0 { if errno == EINTR { continue }; return false }
             offset += n
         }
+        return true
     }
 }
 
@@ -366,9 +372,9 @@ private func testURLLinesFromFile() async throws {
         ("mixed line endings", "alpha\r\nbeta\ngamma\rdelta\n", ["alpha", "beta", "gamma", "delta"]),
         ("no trailing newline", "one\ntwo", ["one", "two"]),
         ("empty file", "", []),
-        ("only newlines", "\n\n", ["", ""]),
+        ("only newlines", "\n\n", []), // Apple's AsyncLineSequence drops empty lines.
         ("multibyte utf-8", "caf\u{e9}\n\u{1F680}\n", ["caf\u{e9}", "\u{1F680}"]),
-        ("blank line in the middle", "a\n\nb\n", ["a", "", "b"]),
+        ("blank line in the middle", "a\n\nb\n", ["a", "b"]),
     ]
     for (name, text, want) in cases {
         let path = tempPath("lines")
@@ -376,12 +382,17 @@ private func testURLLinesFromFile() async throws {
         defer { try? FileManager.default.removeItem(atPath: path) }
         var got = [String]()
         do {
-            let sequence = try await URL(fileURLWithPath: path).lines
-            for await line in sequence { got.append(line) }
+            for try await line in URL(fileURLWithPath: path).lines { got.append(line) }
         }
         catch { failures += 1; out("FAIL URL.lines \(name) threw \(error)"); continue }
         checkEqual("URL.lines \(name)", got, want)
     }
+
+    let missing = URL(fileURLWithPath: tempPath("missing")).lines // Only iterating it may throw.
+    do {
+        for try await _ in missing {}
+        check("URL.lines missing file throws", false)
+    } catch { checkEqual("URL.lines missing file throws", (error as? CocoaError)?.code, .fileReadNoSuchFile) }
 }
 
 private func testFileHandleBytes() async throws {
@@ -396,26 +407,42 @@ private func testFileHandleBytes() async throws {
         skip("FileHandle.bytes", "could not open temp file"); return
     }
     var got = [UInt8]()
-    let byteStream = await handle.bytes
-    for await b in byteStream { got.append(b) }
+    for try await b in handle.bytes { got.append(b) }
     checkEqual("FileHandle.bytes count", got.count, bytes.count)
     check("FileHandle.bytes content", got == bytes)
 
     // Reading an already-drained handle yields no further bytes.
     var again = [UInt8]()
-    let drained = await handle.bytes
-    for await b in drained { again.append(b) }
+    for try await b in handle.bytes { again.append(b) }
     checkEqual("FileHandle.bytes on drained handle", again.count, 0)
 
     let emptyPath = tempPath("empty")
     if FileManager.default.createFile(atPath: emptyPath, contents: Data(), attributes: nil),
        let empty = FileHandle(forReadingAtPath: emptyPath) {
         var e2 = [UInt8]()
-        let emptyStream = await empty.bytes
-        for await b in emptyStream { e2.append(b) }
+        for try await b in empty.bytes { e2.append(b) }
         checkEqual("FileHandle.bytes empty file", e2.count, 0)
         try? FileManager.default.removeItem(atPath: emptyPath)
     }
+
+    // A pipe has no end of file while its writer is open: bytes must arrive before that, and
+    // cancellation must end a read that is waiting for more.
+    let pipe = Pipe()
+    let reader = pipe.fileHandleForReading
+    pipe.fileHandleForWriting.write(Data("first\nsecond".utf8))
+    let first = await withTimeout(5) { () -> String? in
+        for try await line in reader.bytes.lines { return line }
+        return nil
+    }
+    checkEqual("FileHandle.bytes delivers before EOF", first ?? nil, "first")
+    let blocked = Task { for try await _ in reader.bytes {} }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    blocked.cancel()
+    let cancelled = await withTimeout(5) { () -> Bool in
+        do { try await blocked.value; return false } catch { return error is CancellationError }
+    }
+    checkEqual("FileHandle.bytes blocked read is cancellable", cancelled, true)
+    pipe.fileHandleForWriting.closeFile()
 }
 
 private func testNotificationStream() async throws {
@@ -439,11 +466,16 @@ private func testNotificationStream() async throws {
     let received = await withTimeout(3) { await consumer.value } ?? -1
     checkEqual("NotificationCenter.notifications delivered 3", received, 3)
 
-    // After the loop ended the observer must be gone: further posts must not crash or leak into a
-    // finished stream. Nothing observable should change.
+    // After the loop ended the observer must be gone, and with it the reference to the last sequence.
+    weak var released: NotificationCenter.Notifications?
+    do {
+        let sequence = NotificationCenter.default.notifications(named: name)
+        released = sequence
+        NotificationCenter.default.post(name: name, object: nil)
+        for await _ in sequence { break }
+    }
+    check("notifications sequence is released after break", released == nil)
     NotificationCenter.default.post(name: name, object: nil)
-    try? await Task.sleep(nanoseconds: 100_000_000)
-    check("notifications stream survived a post after termination", true)
 
     let nilStream = NotificationCenter.default.notifications(named: name)
     let secondCount = Counter()
@@ -479,6 +511,16 @@ private func testCancellationWithoutNetwork() async throws {
 
 // MARK: - HTTP checks (loopback fixture)
 
+/// Compile-time check: clients conform URLSession to protocols that name the methods without a delegate.
+private protocol Loading {
+    func data(for request: URLRequest) async throws -> (Data, URLResponse)
+    func data(from url: URL) async throws -> (Data, URLResponse)
+    func upload(for request: URLRequest, from bodyData: Data) async throws -> (Data, URLResponse)
+    func download(for request: URLRequest) async throws -> (URL, URLResponse)
+    func download(from url: URL) async throws -> (URL, URLResponse)
+}
+extension URLSession: Loading {}
+
 private func testHTTP(_ base: String) async {
     let session = URLSession.shared
 
@@ -509,7 +551,7 @@ private func testHTTP(_ base: String) async {
     if let result = await withTimeout(20, { try await session.bytes(from: URL(string: base + "/bytes")!) }) {
         let (sequence, _) = result
         var got = [UInt8]()
-        for await b in sequence { got.append(b) }
+        do { for try await b in sequence { got.append(b) } } catch { out("     bytes threw \(error)") }
         checkEqual("URLSession.bytes(from:) content", String(decoding: got, as: UTF8.self), FixtureServer.bytesBody)
         checkEqual("URLSession.bytes(from:) count", got.count, FixtureServer.bytesBody.utf8.count)
     } else { failures += 1; out("FAIL URLSession.bytes(from:) timed out or threw") }
@@ -543,6 +585,15 @@ private func testHTTP(_ base: String) async {
                    FixtureServer.echoPrefix + String(decoding: payload, as: UTF8.self))
     } else { failures += 1; out("FAIL URLSession.upload(for:from:) timed out or threw") }
 
+    let uploadPath = tempPath("upload")
+    if writeFile(uploadPath, "from-a-file") {
+        if let result = await withTimeout(30, { try await session.upload(for: post, fromFile: URL(fileURLWithPath: uploadPath)) }) {
+            checkEqual("URLSession.upload(for:fromFile:) echoed body", String(decoding: result.0, as: UTF8.self),
+                       FixtureServer.echoPrefix + "from-a-file")
+        } else { failures += 1; out("FAIL URLSession.upload(for:fromFile:) timed out or threw") }
+        try? FileManager.default.removeItem(atPath: uploadPath)
+    } else { skip("URLSession.upload(for:fromFile:)", "could not write temp file") }
+
     // 6. A non-2xx response is delivered as data + response, not thrown.
     if let result = await withTimeout(20, { try await session.data(from: URL(string: base + "/status404")!) }) {
         let (data, response) = result
@@ -555,7 +606,16 @@ private func testHTTP(_ base: String) async {
         checkEqual("URL.lines over HTTP", lines, ["alpha", "beta", "gamma", "delta"])
     } else { failures += 1; out("FAIL URL.lines over HTTP timed out or threw") }
 
-    // 8. Cancellation interrupts an in-flight request instead of waiting for it.
+    // 8. An endless response is delivered line by line, and leaving the loop ends the transfer (the
+    //    fixture serves one connection at a time, so the next request would hang otherwise).
+    let ticks = await withTimeout(20) { () -> [String] in
+        var seen = [String]()
+        for try await line in URL(string: base + "/ticks")!.lines { seen.append(line); if seen.count == 3 { break } }
+        return seen
+    }
+    checkEqual("URL.lines streams an endless response", ticks ?? [], ["tick 0", "tick 1", "tick 2"])
+
+    // 9. Cancellation interrupts an in-flight request instead of waiting for it.
     let started = Date()
     let task = Task { () -> Error? in
         do { _ = try await session.data(from: URL(string: base + "/slow")!); return nil }
@@ -566,7 +626,7 @@ private func testHTTP(_ base: String) async {
     let error = await withTimeout(6) { await task.value } ?? nil
     let elapsed = Date().timeIntervalSince(started)
     let slowSeconds = Double(FixtureServer.slowDelayMicros) / 1_000_000
-    check("URLSession.data cancellation throws", error != nil)
+    checkEqual("URLSession.data cancellation throws URLError.cancelled", (error as? URLError)?.code, .cancelled)
     if let error = error { out("     cancellation error: \(error)") }
     check("URLSession.data cancellation returns before the slow reply (\(String(format: "%.2f", elapsed))s < \(slowSeconds)s)",
           elapsed < slowSeconds)
@@ -581,8 +641,7 @@ private func testHTTP(_ base: String) async {
 
 private func collectLines(_ url: URL) async throws -> [String] {
     var lines = [String]()
-    let sequence = try await url.lines
-    for await line in sequence { lines.append(line) }
+    for try await line in url.lines { lines.append(line) }
     return lines
 }
 

@@ -14,13 +14,14 @@ The test must drain the main queue with `CFRunLoopRun()` (an app's UIApplication
   `reduce`/`contains`/`first(where:)`, `AsyncStream` buffering policies and `makeStream`, `AsyncThrowingStream`,
   termination, `withTaskCancellationHandler`, task priority, 2000 child tasks, `cancelAll`.
 * `FoundationAsync.swift` – Foundation adapter regression checks with an in-process loopback HTTP
-  fixture: data/bytes/upload/download, cancellation, notifications, buffered file bytes/lines,
+  fixture: data/bytes/upload/download, streaming, cancellation, notifications, file bytes/lines,
   JSON fragments, URL path helpers. A skipped HTTP fixture is **not** a networking pass.
+* `run-async-sequence-tests.sh [SWIFTC]` – Linux: compiles `ConcurrencyBackports.swift` with a stock Swift
+  5.10 toolchain and runs `AsyncSequenceHostTests.swift` on its byte, line, stream and notification sequences.
 * `check-stage-failure.py` – host regression for build-stage error propagation and stamp creation.
 
-See [API inventory](API-INVENTORY.md) for implemented adapters, non-streaming limitations and
-remaining API work. Adapter byte/line properties are not yet source/behavior equivalent to Apple's
-lazy streaming APIs. The embedded Foundation overlay now links `_Concurrency`, so apps using
+See [API inventory](API-INVENTORY.md) for implemented adapters, their differences from Apple's and
+remaining API work. The embedded Foundation overlay now links `_Concurrency`, so apps using
 Foundation load that runtime even if their own code has no async calls.
 
 The runner signs only private runtime copies; it must never modify the hash-qualified toolchain.

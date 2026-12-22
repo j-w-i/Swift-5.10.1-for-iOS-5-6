@@ -6,6 +6,10 @@ __attribute__((used)) static Protocol *FBPSessionDelegateProtocol(void) { return
 __attribute__((used)) static Protocol *FBPTaskDelegateProtocol(void) { return @protocol(NSURLSessionTaskDelegate); }
 __attribute__((used)) static Protocol *FBPDataDelegateProtocol(void) { return @protocol(NSURLSessionDataDelegate); }
 __attribute__((used)) static Protocol *FBPDownloadDelegateProtocol(void) { return @protocol(NSURLSessionDownloadDelegate); }
+// Scalar equivalents of iOS 7 enumerations, as for FBPURLSessionTaskState in the header.
+typedef NS_ENUM(NSInteger, FBPAuthDisposition) { FBPAuthUseCredential=0, FBPAuthDefaultHandling=1, FBPAuthCancel=2, FBPAuthRejectProtectionSpace=3 };
+typedef NS_ENUM(NSInteger, FBPResponseDisposition) { FBPResponseCancel=0, FBPResponseAllow=1 };
+typedef void (^FBPAuthCompletion)(FBPAuthDisposition, NSURLCredential *);
 static Class FBPNative(NSString *name) {
 #ifndef FBP_FORCE_TEST_RUNTIME
     return NSClassFromString(name);
@@ -38,7 +42,7 @@ static NSThread *FBPNetworkThread(void) {
 @implementation FBPNetworkBlock (Thread)
 + (void)threadMain:(id)unused { @autoreleasepool {
     NSRunLoop *loop=[NSRunLoop currentRunLoop];
-    [loop addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode]; // keeps the run loop alive
+    [loop addPort:[NSPort port] forMode:NSDefaultRunLoopMode]; // keeps the run loop alive
     for(;;) @autoreleasepool { [loop runMode:NSDefaultRunLoopMode beforeDate:[NSDate distantFuture]]; }
 } }
 @end
@@ -47,25 +51,111 @@ static void FBPOnNetworkThread(void (^block)(void)) {
     [b performSelector:@selector(run) onThread:FBPNetworkThread() withObject:nil waitUntilDone:NO];
 }
 
+static NSError *FBPURLError(NSInteger code, NSString *description, NSURL *url) {
+    NSMutableDictionary *info=[NSMutableDictionary dictionaryWithObject:description forKey:NSLocalizedDescriptionKey];
+    if(url) {
+        [info setObject:url forKey:NSURLErrorFailingURLErrorKey];
+        [info setObject:url.absoluteString forKey:NSURLErrorFailingURLStringErrorKey];
+    }
+    return [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:info];
+}
+
+// In-memory cookies of an ephemeral configuration. NSURLConnection can only use the process-wide,
+// persistent NSHTTPCookieStorage, so ephemeral requests bypass it and carry these explicitly.
+@interface FBPCookieJar : NSObject
+- (void)storeCookiesFromResponse:(NSURLResponse *)response;
+- (NSString *)headerForURL:(NSURL *)url;
+@end
+@implementation FBPCookieJar { NSMutableArray *_cookies; }
+- (id)init { if((self=[super init])) _cookies=[NSMutableArray array]; return self; }
+static BOOL FBPCookieMatchesHost(NSHTTPCookie *cookie, NSURL *url) {
+    NSString *host=[url.host lowercaseString], *domain=[cookie.domain lowercaseString];
+    if(!host || !domain) return NO;
+    if(![domain hasPrefix:@"."]) return [host isEqualToString:domain];
+    return [host hasSuffix:domain] || [host isEqualToString:[domain substringFromIndex:1]];
+}
+static BOOL FBPCookieMatchesPath(NSHTTPCookie *cookie, NSURL *url) {
+    NSString *path=url.path.length ? url.path : @"/", *prefix=cookie.path.length ? cookie.path : @"/";
+    if(![path hasPrefix:prefix]) return NO;
+    return path.length==prefix.length || [prefix hasSuffix:@"/"] || [path characterAtIndex:prefix.length]=='/';
+}
+- (void)storeCookiesFromResponse:(NSURLResponse *)response {
+    if(![response isKindOfClass:[NSHTTPURLResponse class]]) return;
+    NSArray *received=[NSHTTPCookie cookiesWithResponseHeaderFields:[(NSHTTPURLResponse *)response allHeaderFields] forURL:response.URL];
+    @synchronized(self) {
+        for(NSHTTPCookie *cookie in received) {
+            if(!FBPCookieMatchesHost(cookie, response.URL)) continue;
+            NSUInteger existing=[_cookies indexOfObjectPassingTest:^BOOL(NSHTTPCookie *other, NSUInteger i, BOOL *stop) {
+                return [other.name isEqual:cookie.name] && [other.domain isEqual:cookie.domain] && [other.path isEqual:cookie.path];
+            }];
+            if(existing!=NSNotFound) [_cookies removeObjectAtIndex:existing];
+            if(!cookie.expiresDate || [cookie.expiresDate timeIntervalSinceNow]>0) [_cookies addObject:cookie];
+        }
+    }
+}
+- (NSString *)headerForURL:(NSURL *)url {
+    BOOL secure=[[url.scheme lowercaseString] isEqual:@"https"];
+    NSMutableArray *matching=[NSMutableArray array];
+    @synchronized(self) {
+        for(NSHTTPCookie *cookie in _cookies) {
+            if(cookie.expiresDate && [cookie.expiresDate timeIntervalSinceNow]<=0) continue;
+            if((secure || !cookie.isSecure) && FBPCookieMatchesHost(cookie, url) && FBPCookieMatchesPath(cookie, url)) [matching addObject:cookie];
+        }
+    }
+    if(!matching.count) return nil;
+    return [[NSHTTPCookie requestHeaderFieldsWithCookies:matching] objectForKey:@"Cookie"];
+}
+@end
+
+// NSURLSession's documented default for timeoutIntervalForResource: 7 days.
+static const NSTimeInterval FBPDefaultResourceTimeout=7*24*60*60;
+
 @interface FBPURLSessionConfiguration ()
 @property(strong) id nativeConfiguration;
+@property(strong) FBPCookieJar *cookieJar; // Set only for ephemeral configurations on the legacy transport.
 @end
 @implementation FBPURLSessionConfiguration
-@synthesize timeoutIntervalForRequest=_timeoutIntervalForRequest, requestCachePolicy=_requestCachePolicy, HTTPAdditionalHeaders=_HTTPAdditionalHeaders, HTTPShouldSetCookies=_HTTPShouldSetCookies, HTTPShouldUsePipelining=_HTTPShouldUsePipelining;
+@synthesize timeoutIntervalForRequest=_timeoutIntervalForRequest, timeoutIntervalForResource=_timeoutIntervalForResource, requestCachePolicy=_requestCachePolicy, HTTPAdditionalHeaders=_HTTPAdditionalHeaders, HTTPShouldSetCookies=_HTTPShouldSetCookies, HTTPShouldUsePipelining=_HTTPShouldUsePipelining;
 + (instancetype)defaultSessionConfiguration { return [[self alloc] init]; }
-+ (instancetype)ephemeralSessionConfiguration { [NSException raise:NSInvalidArgumentException format:@"Ephemeral sessions are outside the supported subset"]; return nil; }
-- (id)init { if((self=[super init])) { _timeoutIntervalForRequest=60; _HTTPShouldSetCookies=YES; _nativeConfiguration=[FBPNative(@"NSURLSessionConfiguration") defaultSessionConfiguration]; } return self; }
++ (instancetype)ephemeralSessionConfiguration {
+    FBPURLSessionConfiguration *c=[[self alloc] init];
+    Class native=FBPNative(@"NSURLSessionConfiguration");
+    if(native) c.nativeConfiguration=[native ephemeralSessionConfiguration];
+    else c.cookieJar=[FBPCookieJar new];
+    return c;
+}
+- (id)init {
+    if((self=[super init])) {
+        _timeoutIntervalForRequest=60; _timeoutIntervalForResource=FBPDefaultResourceTimeout; _HTTPShouldSetCookies=YES;
+        _nativeConfiguration=[FBPNative(@"NSURLSessionConfiguration") defaultSessionConfiguration];
+    }
+    return self;
+}
 #define CONFIG_ACCESS(type, name, setter) \
 - (type)name { @synchronized(self) { return _nativeConfiguration ? [_nativeConfiguration name] : _##name; } } \
 - (void)setter:(type)v { @synchronized(self) { _##name=v; [_nativeConfiguration setter:v]; } }
 CONFIG_ACCESS(NSTimeInterval, timeoutIntervalForRequest, setTimeoutIntervalForRequest)
+CONFIG_ACCESS(NSTimeInterval, timeoutIntervalForResource, setTimeoutIntervalForResource)
 CONFIG_ACCESS(NSURLRequestCachePolicy, requestCachePolicy, setRequestCachePolicy)
 CONFIG_ACCESS(BOOL, HTTPShouldSetCookies, setHTTPShouldSetCookies)
 CONFIG_ACCESS(BOOL, HTTPShouldUsePipelining, setHTTPShouldUsePipelining)
 #undef CONFIG_ACCESS
 - (NSDictionary *)HTTPAdditionalHeaders { @synchronized(self) { return _nativeConfiguration ? [_nativeConfiguration HTTPAdditionalHeaders] : _HTTPAdditionalHeaders; } }
 - (void)setHTTPAdditionalHeaders:(NSDictionary *)v { @synchronized(self) { _HTTPAdditionalHeaders=[v copy]; [_nativeConfiguration setHTTPAdditionalHeaders:v]; } }
-- (id)copyWithZone:(NSZone *)zone { @synchronized(self) { FBPURLSessionConfiguration *c=[[[self class] allocWithZone:zone] init]; c.timeoutIntervalForRequest=self.timeoutIntervalForRequest; c.requestCachePolicy=self.requestCachePolicy; c.HTTPAdditionalHeaders=self.HTTPAdditionalHeaders; c.HTTPShouldSetCookies=self.HTTPShouldSetCookies; c.HTTPShouldUsePipelining=self.HTTPShouldUsePipelining; c.nativeConfiguration=[_nativeConfiguration copy]; return c; } }
+- (id)copyWithZone:(NSZone *)zone {
+    @synchronized(self) {
+        FBPURLSessionConfiguration *c=[[[self class] allocWithZone:zone] init];
+        c.timeoutIntervalForRequest=self.timeoutIntervalForRequest;
+        c.timeoutIntervalForResource=self.timeoutIntervalForResource;
+        c.requestCachePolicy=self.requestCachePolicy;
+        c.HTTPAdditionalHeaders=self.HTTPAdditionalHeaders;
+        c.HTTPShouldSetCookies=self.HTTPShouldSetCookies;
+        c.HTTPShouldUsePipelining=self.HTTPShouldUsePipelining;
+        c.cookieJar=_cookieJar; // Like a native HTTPCookieStorage: copies refer to the same store.
+        c.nativeConfiguration=[_nativeConfiguration copy];
+        return c;
+    }
+}
 @end
 
 @class FBPNativeSessionDelegate;
@@ -102,6 +192,17 @@ CONFIG_ACCESS(BOOL, HTTPShouldUsePipelining, setHTTPShouldUsePipelining)
 @property(copy) id completion;
 @property NSUInteger suspendCount;
 @property BOOL started;
+@property NSUInteger holdCount;                 // Reasons why transport events must wait; see -deliver:.
+@property(strong) NSMutableArray *heldEvents;
+@property NSUInteger redirectCount;
+@property(strong) id taskDelegate;
+@property(strong) NSURL *bodyFile;
+@property BOOL hasResourceTimer;
+@property BOOL ephemeral;                       // Must not touch the persistent cookie, cache and credential stores.
+@property(strong) FBPCookieJar *cookieJar;      // Of an ephemeral session that sets cookies.
+@property(copy) void (^onResponse)(NSURLResponse *);
+@property(copy) void (^onData)(NSData *);
+@property(copy) void (^onFinish)(NSError *);
 @property BOOL terminal;
 @property BOOL download;
 @property(strong) NSOutputStream *fileStream;
@@ -109,10 +210,18 @@ CONFIG_ACCESS(BOOL, HTTPShouldUsePipelining, setHTTPShouldUsePipelining)
 - (void)finish:(NSError *)error;
 - (void)nativeFinishedWithData:(NSData *)data location:(NSURL *)location response:(NSURLResponse *)response error:(NSError *)error;
 - (void)nativeDownloaded:(NSURL *)location;
-- (BOOL)hasCompletion;
+- (void)startWithRequest:(NSURLRequest *)request;
+- (void)performRedirect:(NSURLRequest *)request response:(NSHTTPURLResponse *)response completion:(void (^)(NSURLRequest *))completion;
+- (BOOL)performChallenge:(NSURLAuthenticationChallenge *)challenge completion:(FBPAuthCompletion)completion;
+- (BOOL)performResponse:(NSURLResponse *)response completion:(void (^)(BOOL allow))completion;
+- (BOOL)performCaching:(NSCachedURLResponse *)proposed completion:(void (^)(NSCachedURLResponse *))completion;
+- (void)performData:(NSData *)data;
+- (void)performSentBytes:(int64_t)bytes total:(int64_t)total expected:(int64_t)expected;
+- (void)performWrittenBytes:(int64_t)bytes total:(int64_t)total expected:(int64_t)expected;
 @end
-@interface FBPNativeSessionDelegate : NSObject
+@interface FBPNativeSessionDelegate : NSObject { BOOL _handlesSessionChallenges; }
 @property(strong) FBPURLSession *owner;
+- (id)initWithOwner:(FBPURLSession *)owner;
 @end
 
 @implementation FBPURLSession
@@ -123,7 +232,7 @@ CONFIG_ACCESS(BOOL, HTTPShouldUsePipelining, setHTTPShouldUsePipelining)
     if(!c) [NSException raise:NSInvalidArgumentException format:@"configuration must not be nil"];
     FBPURLSession *s=[[self alloc] init]; s->_configuration=[c copy]; s->_delegate=d; s->_delegateQueue=q ?: [[NSOperationQueue alloc] init]; if(!q) s->_delegateQueue.maxConcurrentOperationCount=1; s.tasks=[NSMutableSet set]; s.nextIdentifier=1; s.callbackMonitor=[NSObject new];
     Class native=FBPNative(@"NSURLSession");
-    if(native) { FBPNativeSessionDelegate *bridge=[FBPNativeSessionDelegate new]; bridge.owner=s; s.nativeBridge=bridge; NSOperationQueue *transport=[NSOperationQueue new]; transport.maxConcurrentOperationCount=1; s.nativeSession=[native sessionWithConfiguration:s->_configuration.nativeConfiguration delegate:bridge delegateQueue:transport]; }
+    if(native) { FBPNativeSessionDelegate *bridge=[[FBPNativeSessionDelegate alloc] initWithOwner:s]; s.nativeBridge=bridge; NSOperationQueue *transport=[NSOperationQueue new]; transport.maxConcurrentOperationCount=1; s.nativeSession=[native sessionWithConfiguration:s->_configuration.nativeConfiguration delegate:bridge delegateQueue:transport]; }
     return s;
 }
 - (FBPURLSessionConfiguration *)configuration { @synchronized(self) { return [_configuration copy]; } }
@@ -139,33 +248,40 @@ CONFIG_ACCESS(BOOL, HTTPShouldUsePipelining, setHTTPShouldUsePipelining)
 - (void)finishTasksAndInvalidate { @synchronized(self) { if(_shared) return; _invalidating=YES; if(_nativeSession) [_nativeSession finishTasksAndInvalidate]; else [self checkInvalidation]; } }
 - (void)invalidateAndCancel { NSArray *tasks; @synchronized(self) { if(_shared) return; _invalidating=YES; if(_nativeSession) { [_nativeSession invalidateAndCancel]; return; } tasks=[_tasks allObjects]; } for(FBPURLSessionTask *t in tasks) [t cancel]; [self checkInvalidation]; }
 - (void)getTasksWithCompletionHandler:(void (^)(NSArray *,NSArray *,NSArray *))completion { if(!completion) return; NSMutableArray *d=[NSMutableArray array], *u=[NSMutableArray array], *f=[NSMutableArray array]; @synchronized(self) { for(id t in _tasks) { if([t isKindOfClass:[FBPURLSessionUploadTask class]]) [u addObject:t]; else if([t isKindOfClass:[FBPURLSessionDownloadTask class]]) [f addObject:t]; else [d addObject:t]; } } [self enqueue:^{ completion(d,u,f); }]; }
-- (id)task:(Class)cls request:(NSURLRequest *)request completion:(id)completion { return [self task:cls request:request body:nil completion:completion]; }
-- (id)task:(Class)cls request:(NSURLRequest *)request body:(NSData *)body completion:(id)completion {
+- (void)getAllTasksWithCompletionHandler:(void (^)(NSArray *))completion {
+    if(!completion) return;
+    NSArray *tasks; @synchronized(self) { tasks=[_tasks allObjects]; }
+    [self enqueue:^{ completion(tasks); }];
+}
+- (id)task:(Class)cls request:(NSURLRequest *)request completion:(id)completion { return [self task:cls request:request body:nil file:nil completion:completion]; }
+- (id)task:(Class)cls request:(NSURLRequest *)request body:(NSData *)body file:(NSURL *)file completion:(id)completion {
     if(!request.URL) [NSException raise:NSInvalidArgumentException format:@"request URL must not be nil"];
     @synchronized(self) {
         if(_invalidating) [NSException raise:NSInternalInconsistencyException format:@"Session is invalidated"];
         FBPURLSessionTask *t=[[cls alloc] init]; t.session=self; t.download=[t isKindOfClass:[FBPURLSessionDownloadTask class]]; t.completion=completion;
         if(_nativeSession) {
-            // Apple's shared session has no wrapper-owned delegate bridge. Its
-            // handler-less public tasks still need a private retirement path;
-            // otherwise the singleton retains completed wrappers indefinitely.
-            BOOL needsRetirementHandler = completion != nil || _nativeBridge == nil;
-            if(t.download) {
-                if(needsRetirementHandler) t.nativeTask=[_nativeSession downloadTaskWithRequest:request completionHandler:^(NSURL *url,NSURLResponse *r,NSError *e) { [t nativeFinishedWithData:nil location:url response:r error:e]; }];
-                else t.nativeTask=[_nativeSession downloadTaskWithRequest:request];
-            } else if([t isKindOfClass:[FBPURLSessionUploadTask class]]) {
-                if(needsRetirementHandler) t.nativeTask=[_nativeSession uploadTaskWithRequest:request fromData:body completionHandler:^(NSData *data,NSURLResponse *r,NSError *e) { [t nativeFinishedWithData:data location:nil response:r error:e]; }];
-                else t.nativeTask=[_nativeSession uploadTaskWithRequest:request fromData:body];
-            } else {
-                if(needsRetirementHandler) t.nativeTask=[_nativeSession dataTaskWithRequest:request completionHandler:^(NSData *data,NSURLResponse *r,NSError *e) { [t nativeFinishedWithData:data location:nil response:r error:e]; }];
-                else t.nativeTask=[_nativeSession dataTaskWithRequest:request];
-            }
+            // Tasks without a handler report through the delegate bridge, which also retires their wrappers.
+            void (^finish)(NSData *,NSURLResponse *,NSError *)=^(NSData *data,NSURLResponse *r,NSError *e) { [t nativeFinishedWithData:data location:nil response:r error:e]; };
+            if(t.download) t.nativeTask=completion
+                ? [_nativeSession downloadTaskWithRequest:request completionHandler:^(NSURL *url,NSURLResponse *r,NSError *e) { [t nativeFinishedWithData:nil location:url response:r error:e]; }]
+                : [_nativeSession downloadTaskWithRequest:request];
+            else if(file) t.nativeTask=completion
+                ? [_nativeSession uploadTaskWithRequest:request fromFile:file completionHandler:finish]
+                : [_nativeSession uploadTaskWithRequest:request fromFile:file];
+            else if([t isKindOfClass:[FBPURLSessionUploadTask class]]) t.nativeTask=completion
+                ? [_nativeSession uploadTaskWithRequest:request fromData:body completionHandler:finish]
+                : [_nativeSession uploadTaskWithRequest:request fromData:body];
+            else t.nativeTask=completion
+                ? [_nativeSession dataTaskWithRequest:request completionHandler:finish]
+                : [_nativeSession dataTaskWithRequest:request];
         } else {
             // Native currentRequest preserves the request's timeout/cache values,
             // even when defaults are applied later by the transport.
             NSMutableURLRequest *r=[request mutableCopy]; if([t isKindOfClass:[FBPURLSessionUploadTask class]]) r.HTTPBody=body;
             for(NSString *key in _configuration.HTTPAdditionalHeaders) if(![r valueForHTTPHeaderField:key]) [r setValue:[[_configuration.HTTPAdditionalHeaders objectForKey:key] description] forHTTPHeaderField:key];
             t.originalRequest=request; t.currentRequest=r; t.taskIdentifier=_nextIdentifier++; t.state=FBPTaskSuspended; t.suspendCount=1; t.countOfBytesExpectedToReceive=-1; t.countOfBytesExpectedToSend=r.HTTPBody ? [r.HTTPBody length] : 0;
+            t.ephemeral=_configuration.cookieJar!=nil; if(_configuration.HTTPShouldSetCookies && request.HTTPShouldHandleCookies) t.cookieJar=_configuration.cookieJar;
+            if(file) { t.bodyFile=file; t.countOfBytesExpectedToSend=[[[NSFileManager defaultManager] attributesOfItemAtPath:file.path error:NULL] fileSize]; }
         }
         [_tasks addObject:t]; return t;
     }
@@ -175,7 +291,17 @@ CONFIG_ACCESS(BOOL, HTTPShouldUsePipelining, setHTTPShouldUsePipelining)
 - (FBPURLSessionDataTask *)dataTaskWithURL:(NSURL *)u { return [self dataTaskWithRequest:[NSURLRequest requestWithURL:u]]; }
 - (FBPURLSessionDataTask *)dataTaskWithURL:(NSURL *)u completionHandler:(void (^)(NSData *,NSURLResponse *,NSError *))c { return [self dataTaskWithRequest:[NSURLRequest requestWithURL:u] completionHandler:c]; }
 - (FBPURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)r fromData:(NSData *)d { return [self uploadTaskWithRequest:r fromData:d completionHandler:nil]; }
-- (FBPURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)r fromData:(NSData *)d completionHandler:(void (^)(NSData *,NSURLResponse *,NSError *))c { return [self task:[FBPURLSessionUploadTask class] request:r body:d completion:c]; }
+- (FBPURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)r fromData:(NSData *)d completionHandler:(void (^)(NSData *,NSURLResponse *,NSError *))c { return [self task:[FBPURLSessionUploadTask class] request:r body:d file:nil completion:c]; }
+- (FBPURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)r fromFile:(NSURL *)f { return [self uploadTaskWithRequest:r fromFile:f completionHandler:nil]; }
+- (FBPURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)r fromFile:(NSURL *)f completionHandler:(void (^)(NSData *,NSURLResponse *,NSError *))c {
+    if(![f isFileURL]) [NSException raise:NSInvalidArgumentException format:@"upload source must be a file URL"];
+    return [self task:[FBPURLSessionUploadTask class] request:r body:nil file:f completion:c];
+}
+- (FBPURLSessionDataTask *)fbp_streamTaskWithRequest:(NSURLRequest *)r onResponse:(void (^)(NSURLResponse *))onResponse onData:(void (^)(NSData *))onData onFinish:(void (^)(NSError *))onFinish {
+    FBPURLSessionDataTask *t=[self dataTaskWithRequest:r];
+    t.onResponse=onResponse; t.onData=onData; t.onFinish=onFinish;
+    return t;
+}
 - (FBPURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)r { return [self downloadTaskWithRequest:r completionHandler:nil]; }
 - (FBPURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)r completionHandler:(void (^)(NSURL *,NSURLResponse *,NSError *))c { return [self task:[FBPURLSessionDownloadTask class] request:r completion:c]; }
 - (FBPURLSessionDownloadTask *)downloadTaskWithURL:(NSURL *)u { return [self downloadTaskWithRequest:[NSURLRequest requestWithURL:u]]; }
@@ -202,65 +328,360 @@ FBP_ACCESS(int64_t, countOfBytesExpectedToSend, setCountOfBytesExpectedToSend)
 FBP_REQUEST_ACCESS(originalRequest, setOriginalRequest)
 FBP_REQUEST_ACCESS(currentRequest, setCurrentRequest)
 #undef FBP_REQUEST_ACCESS
-- (BOOL)hasCompletion { @synchronized(self) { return _completion!=nil; } }
 - (NSError *)error { @synchronized(self) { return _error ?: [_nativeTask error]; } }
 - (void)setError:(NSError *)value { @synchronized(self) { _error=value; } }
 - (NSString *)taskDescription { @synchronized(self) { return _nativeTask ? [_nativeTask taskDescription] : _taskDescription; } }
 - (void)setTaskDescription:(NSString *)value { @synchronized(self) { _taskDescription=[value copy]; [_nativeTask setTaskDescription:value]; } }
+- (void)fbp_setTaskDelegate:(id)delegate { @synchronized(self) { if(!_terminal) _taskDelegate=delegate; } }
+
+#pragma mark Lifecycle
 - (void)resume { @synchronized(self) {
     if(_nativeTask) { [(FBPURLSessionTask *)_nativeTask resume]; return; }
-    if(_terminal || _suspendCount==0) return; if(--_suspendCount) return; _state=FBPTaskRunning;
-    if(_started) return;
+    if(_terminal || _suspendCount==0) return;
+    if(--_suspendCount) return;
+    _state=FBPTaskRunning;
+    if(_started) { [self releaseHold]; return; }
     _started=YES;
-    if(_download) { NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:[[NSProcessInfo processInfo] globallyUniqueString]]; _fileURL=[NSURL fileURLWithPath:path]; _fileStream=[NSOutputStream outputStreamToFileAtPath:path append:NO]; [_fileStream open]; }
-    else if(_completion) _data=[NSMutableData data];
-    NSMutableURLRequest *transport=[_currentRequest mutableCopy]; FBPURLSessionConfiguration *config=_session.configuration;
-    if(transport.timeoutInterval==60) transport.timeoutInterval=config.timeoutIntervalForRequest;
-    if(transport.cachePolicy==NSURLRequestUseProtocolCachePolicy) transport.cachePolicy=config.requestCachePolicy;
-    transport.HTTPShouldHandleCookies=transport.HTTPShouldHandleCookies && config.HTTPShouldSetCookies;
-    transport.HTTPShouldUsePipelining=transport.HTTPShouldUsePipelining || config.HTTPShouldUsePipelining;
-    _connection=[[NSURLConnection alloc] initWithRequest:transport delegate:self startImmediately:NO];
-    if(!_connection) { [self finish:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorUnsupportedURL userInfo:nil]]; return; }
-    NSURLConnection *connection=_connection;
-    FBPOnNetworkThread(^{ [connection scheduleInRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes]; [connection start]; });
+    if(_bodyFile && ![[NSFileManager defaultManager] isReadableFileAtPath:_bodyFile.path]) {
+        [self finish:FBPURLError(NSURLErrorFileDoesNotExist, @"The requested URL was not found on this server.", _bodyFile)];
+        return;
+    }
+    if(_download) {
+        NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:[[NSProcessInfo processInfo] globallyUniqueString]];
+        _fileURL=[NSURL fileURLWithPath:path];
+        _fileStream=[NSOutputStream outputStreamToFileAtPath:path append:NO]; [_fileStream open];
+    } else if(_completion) _data=[NSMutableData data];
+    NSTimeInterval limit=_session.configuration.timeoutIntervalForResource;
+    if(limit>0 && limit<FBPDefaultResourceTimeout) {
+        _hasResourceTimer=YES;
+        FBPOnNetworkThread(^{ [self performSelector:@selector(resourceTimedOut) withObject:nil afterDelay:limit]; });
+    }
+    [self startWithRequest:_currentRequest];
 } }
-- (void)suspend { @synchronized(self) { if(_nativeTask) { [(FBPURLSessionTask *)_nativeTask suspend]; return; } if(_terminal || _state==FBPTaskCanceling) return; ++_suspendCount; _state=FBPTaskSuspended; } }
-- (void)cancel { @synchronized(self) { if(_nativeTask) { [_nativeTask cancel]; return; } if(_terminal) return; _state=FBPTaskCanceling; { NSURLConnection *connection=_connection; FBPOnNetworkThread(^{ [connection cancel]; }); } [self finish:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]]; } }
-// Native files are only valid during the native callback. Move to our own file
-// before queue hopping; our file in turn exists only during the public callback.
-- (void)nativeDownloaded:(NSURL *)location { @synchronized(self) { if(!location) return; NSURL *owned=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[[NSProcessInfo processInfo] globallyUniqueString]]]; NSError *e=nil; if([[NSFileManager defaultManager] moveItemAtURL:location toURL:owned error:&e]) _fileURL=owned; else _error=e; } }
-- (void)nativeFinishedWithData:(NSData *)data location:(NSURL *)location response:(NSURLResponse *)response error:(NSError *)error { @synchronized(self) { if(_terminal) return; if(location) [self nativeDownloaded:location]; _data=[data mutableCopy]; _response=response; [self finish:error ?: _error]; } }
+// Holding back transport events pauses the task as its delegate sees it. The connection itself keeps
+// loading: NSURLConnection cannot be paused or rescheduled once started.
+- (void)suspend { @synchronized(self) {
+    if(_nativeTask) { [(FBPURLSessionTask *)_nativeTask suspend]; return; }
+    if(_terminal || _state==FBPTaskCanceling) return;
+    if(_suspendCount++==0 && _started) ++_holdCount;
+    _state=FBPTaskSuspended;
+} }
+- (void)cancel { @synchronized(self) {
+    if(_nativeTask) { [_nativeTask cancel]; return; }
+    if(_terminal) return;
+    _state=FBPTaskCanceling;
+    [self abortWithError:FBPURLError(NSURLErrorCancelled, @"cancelled", _currentRequest.URL)];
+} }
+- (void)resourceTimedOut { @synchronized(self) {
+    if(!_terminal) [self abortWithError:FBPURLError(NSURLErrorTimedOut, @"The request timed out.", _currentRequest.URL)];
+} }
+- (void)abortWithError:(NSError *)error {
+    NSURLConnection *connection=_connection;
+    if(connection) FBPOnNetworkThread(^{ [connection cancel]; });
+    [self finish:error];
+}
 - (void)finish:(NSError *)error { @synchronized(self) {
-    if(_terminal) return; _terminal=YES; _state=FBPTaskCompleted; _error=error; [_fileStream close]; _fileStream=nil; _connection=nil;
-    FBPURLSession *session=_session; id completion=_completion; _completion=nil; NSData *data=[_data copy]; _data=nil; NSURL *location=_fileURL; id delegate=session.delegate;
+    if(_terminal) return;
+    _terminal=YES; _error=error;
+    if(_state!=FBPTaskCanceling) _state=FBPTaskCompleted; // A cancelled task completes when its callback runs.
+    [_fileStream close]; _fileStream=nil; _connection=nil; _heldEvents=nil; _taskDelegate=nil;
+    FBPURLSession *session=_session; id completion=_completion, delegate=session.delegate;
+    NSData *data=[_data copy]; NSURL *location=_fileURL; void (^onFinish)(NSError *)=_onFinish;
+    _completion=nil; _data=nil; _onResponse=nil; _onData=nil; _onFinish=nil;
+    if(_hasResourceTimer) FBPOnNetworkThread(^{ [NSObject cancelPreviousPerformRequestsWithTarget:self]; });
+    if(onFinish) onFinish(error);
     [session enqueue:^{
-        if(completion) { if(self.download) ((void (^)(NSURL *,NSURLResponse *,NSError *))completion)(error?nil:location,self.response,error); else ((void (^)(NSData *,NSURLResponse *,NSError *))completion)(error?nil:(data ?: [NSData data]),self.response,error); }
-        else { if(self.download && !error && [delegate respondsToSelector:@selector(URLSession:downloadTask:didFinishDownloadingToURL:)]) [delegate URLSession:(id)session downloadTask:(id)self didFinishDownloadingToURL:location]; if([delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) [delegate URLSession:(id)session task:(id)self didCompleteWithError:error]; }
+        self.state=FBPTaskCompleted;
+        if(onFinish) return;
+        if(completion) {
+            if(self.download) ((void (^)(NSURL *,NSURLResponse *,NSError *))completion)(error?nil:location,self.response,error);
+            else ((void (^)(NSData *,NSURLResponse *,NSError *))completion)(error?nil:(data ?: [NSData data]),self.response,error);
+        } else {
+            if(self.download && !error && [delegate respondsToSelector:@selector(URLSession:downloadTask:didFinishDownloadingToURL:)]) [delegate URLSession:(id)session downloadTask:(id)self didFinishDownloadingToURL:location];
+            if([delegate respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) [delegate URLSession:(id)session task:(id)self didCompleteWithError:error];
+        }
         if(location) [[NSFileManager defaultManager] removeItemAtURL:location error:NULL];
     }];
     [session finished:self]; _session=nil;
 } }
-- (void)connection:(NSURLConnection *)connection didReceiveResponse:(NSURLResponse *)response { @synchronized(self) { if(_terminal) return; _response=response; _countOfBytesExpectedToReceive=response.expectedContentLength; _countOfBytesReceived=0; [_data setLength:0]; if(_fileStream) { [_fileStream close]; _fileStream=[NSOutputStream outputStreamToFileAtPath:_fileURL.path append:NO]; [_fileStream open]; } } }
-- (void)connection:(NSURLConnection *)connection didReceiveData:(NSData *)data { @synchronized(self) { if(_terminal) return;
-    if(_download) { const uint8_t *p=data.bytes; NSUInteger left=data.length; while(left) { NSInteger n=[_fileStream write:p maxLength:left]; if(n<=0) { [_connection cancel]; [self finish:_fileStream.streamError ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil]]; return; } left-=n; p+=n; } }
-    else [_data appendData:data]; _countOfBytesReceived+=data.length;
-    FBPURLSession *s=_session; id d=s.delegate; if(!_completion) { if(_download && [d respondsToSelector:@selector(URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:)]) { int64_t total=_countOfBytesReceived, expected=_countOfBytesExpectedToReceive; [s enqueue:^{ [d URLSession:(id)s downloadTask:(id)self didWriteData:data.length totalBytesWritten:total totalBytesExpectedToWrite:expected]; }]; } else if(!_download && [d respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)]) [s enqueue:^{ [d URLSession:(id)s dataTask:(id)self didReceiveData:data]; }]; }
+
+#pragma mark Native transport results
+// Native files are only valid during the native callback. Move to our own file
+// before queue hopping; our file in turn exists only during the public callback.
+- (void)nativeDownloaded:(NSURL *)location { @synchronized(self) {
+    if(!location) return;
+    NSURL *owned=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[[NSProcessInfo processInfo] globallyUniqueString]]];
+    NSError *e=nil;
+    if([[NSFileManager defaultManager] moveItemAtURL:location toURL:owned error:&e]) _fileURL=owned; else _error=e;
 } }
-- (void)connectionDidFinishLoading:(NSURLConnection *)connection { [self finish:nil]; }
-- (void)connection:(NSURLConnection *)connection didFailWithError:(NSError *)error { [self finish:error]; }
-- (NSCachedURLResponse *)connection:(NSURLConnection *)connection willCacheResponse:(NSCachedURLResponse *)cached { return cached; }
-- (NSURLRequest *)connection:(NSURLConnection *)connection willSendRequest:(NSURLRequest *)request redirectResponse:(NSURLResponse *)response { @synchronized(self) { if(_terminal) return nil; _currentRequest=[request copy]; return request; } }
-- (void)connection:(NSURLConnection *)connection didSendBodyData:(NSInteger)bytes totalBytesWritten:(NSInteger)total totalBytesExpectedToWrite:(NSInteger)expected { @synchronized(self) { if(_terminal) return; _countOfBytesSent=total; _countOfBytesExpectedToSend=expected; FBPURLSession *s=_session; id d=s.delegate; if(!_completion && [d respondsToSelector:@selector(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:)]) [s enqueue:^{ [d URLSession:(id)s task:(id)self didSendBodyData:bytes totalBytesSent:total totalBytesExpectedToSend:expected]; }]; } }
+- (void)nativeFinishedWithData:(NSData *)data location:(NSURL *)location response:(NSURLResponse *)response error:(NSError *)error { @synchronized(self) {
+    if(_terminal) return;
+    if(location) [self nativeDownloaded:location];
+    _data=[data mutableCopy]; _response=response;
+    [self finish:error ?: _error];
+} }
+
+#pragma mark Delegate calls shared by both transports
+// The task's own delegate is asked first; the session's delegate handles what it does not implement.
+- (id)delegateFor:(SEL)selector { @synchronized(self) {
+    if([_taskDelegate respondsToSelector:selector]) return _taskDelegate;
+    id d=_session.delegate;
+    return [d respondsToSelector:selector] ? d : nil;
+} }
+// Completion-handler and streaming tasks bypass the delegate for response and data delivery only.
+- (BOOL)bypassesDelegate { @synchronized(self) { return _completion || _onFinish; } }
+// Wraps a decision callback so that only its first call counts.
+static void (^FBPOnce(void (^block)(id value)))(id) {
+    __block BOOL called=NO; NSObject *monitor=[NSObject new];
+    return ^(id value) { @synchronized(monitor) { if(called) return; called=YES; } block(value); };
+}
+- (void)performRedirect:(NSURLRequest *)request response:(NSHTTPURLResponse *)response completion:(void (^)(NSURLRequest *))completion {
+    id d=[self delegateFor:@selector(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:)]; FBPURLSession *s=self.session;
+    if(!d || !s) { completion(request); return; }
+    void (^once)(id)=FBPOnce(completion);
+    [s enqueue:^{ [d URLSession:(id)s task:(id)self willPerformHTTPRedirection:response newRequest:request completionHandler:once]; }];
+}
+static BOOL FBPIsSessionLevelChallenge(NSURLAuthenticationChallenge *challenge) {
+    NSString *method=challenge.protectionSpace.authenticationMethod;
+    return [method isEqual:NSURLAuthenticationMethodServerTrust] || [method isEqual:NSURLAuthenticationMethodClientCertificate]
+        || [method isEqual:NSURLAuthenticationMethodNTLM] || [method isEqual:NSURLAuthenticationMethodNegotiate];
+}
+// NO when no delegate wants this challenge. Connection-level challenges go to the session method, or to
+// the task method if the delegate lacks the former; the others only ever go to the task method.
+- (BOOL)performChallenge:(NSURLAuthenticationChallenge *)challenge completion:(FBPAuthCompletion)completion {
+    FBPURLSession *s=self.session; id sessionDelegate=s.delegate;
+    if(FBPIsSessionLevelChallenge(challenge) && [sessionDelegate respondsToSelector:@selector(URLSession:didReceiveChallenge:completionHandler:)]) {
+        [s enqueue:^{ [sessionDelegate URLSession:(id)s didReceiveChallenge:challenge completionHandler:(id)completion]; }];
+        return YES;
+    }
+    id d=[self delegateFor:@selector(URLSession:task:didReceiveChallenge:completionHandler:)];
+    if(!d || !s) return NO;
+    [s enqueue:^{ [d URLSession:(id)s task:(id)self didReceiveChallenge:challenge completionHandler:(id)completion]; }];
+    return YES;
+}
+// NO when nobody has to decide: the load continues at once.
+- (BOOL)performResponse:(NSURLResponse *)response completion:(void (^)(BOOL allow))completion {
+    void (^onResponse)(NSURLResponse *)=self.onResponse;
+    if(onResponse) { onResponse(response); return NO; }
+    if(self.download || [self bypassesDelegate]) return NO;
+    id d=[self delegateFor:@selector(URLSession:dataTask:didReceiveResponse:completionHandler:)]; FBPURLSession *s=self.session;
+    if(!d || !s) return NO;
+    void (^once)(id)=FBPOnce(^(NSNumber *allow) { completion([allow boolValue]); });
+    [s enqueue:^{ [d URLSession:(id)s dataTask:(id)self didReceiveResponse:response completionHandler:(id)^(FBPResponseDisposition disposition) {
+        if(disposition!=FBPResponseAllow && disposition!=FBPResponseCancel) [NSException raise:NSInvalidArgumentException format:@"Turning a data task into a download or stream task is not supported"];
+        once([NSNumber numberWithBool:disposition==FBPResponseAllow]);
+    }]; }];
+    return YES;
+}
+// NO when the proposed response should be cached as is.
+- (BOOL)performCaching:(NSCachedURLResponse *)proposed completion:(void (^)(NSCachedURLResponse *))completion {
+    if(self.download || [self bypassesDelegate]) return NO;
+    id d=[self delegateFor:@selector(URLSession:dataTask:willCacheResponse:completionHandler:)]; FBPURLSession *s=self.session;
+    if(!d || !s) return NO;
+    void (^once)(id)=FBPOnce(completion);
+    [s enqueue:^{ [d URLSession:(id)s dataTask:(id)self willCacheResponse:proposed completionHandler:once]; }];
+    return YES;
+}
+- (void)performData:(NSData *)data {
+    void (^onData)(NSData *)=self.onData;
+    if(onData) { onData(data); return; }
+    if([self bypassesDelegate]) return;
+    id d=[self delegateFor:@selector(URLSession:dataTask:didReceiveData:)]; FBPURLSession *s=self.session;
+    if(d && s) [s enqueue:^{ [d URLSession:(id)s dataTask:(id)self didReceiveData:data]; }];
+}
+- (void)performSentBytes:(int64_t)bytes total:(int64_t)total expected:(int64_t)expected {
+    SEL selector=@selector(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:);
+    FBPURLSession *s=self.session; id own=self.taskDelegate;
+    id d=[own respondsToSelector:selector] ? own : ([self bypassesDelegate] ? nil : [self delegateFor:selector]);
+    if(d && s) [s enqueue:^{ [d URLSession:(id)s task:(id)self didSendBodyData:bytes totalBytesSent:total totalBytesExpectedToSend:expected]; }];
+}
+- (void)performWrittenBytes:(int64_t)bytes total:(int64_t)total expected:(int64_t)expected {
+    if([self bypassesDelegate]) return;
+    id d=[self delegateFor:@selector(URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:)]; FBPURLSession *s=self.session;
+    if(d && s) [s enqueue:^{ [d URLSession:(id)s downloadTask:(id)self didWriteData:bytes totalBytesWritten:total totalBytesExpectedToWrite:expected]; }];
+}
+
+#pragma mark Legacy transport
+- (void)startWithRequest:(NSURLRequest *)request {
+    NSMutableURLRequest *transport=[request mutableCopy]; FBPURLSessionConfiguration *config=_session.configuration;
+    if(transport.timeoutInterval==60) transport.timeoutInterval=config.timeoutIntervalForRequest;
+    if(transport.cachePolicy==NSURLRequestUseProtocolCachePolicy) transport.cachePolicy=config.requestCachePolicy;
+    transport.HTTPShouldHandleCookies=transport.HTTPShouldHandleCookies && config.HTTPShouldSetCookies;
+    transport.HTTPShouldUsePipelining=transport.HTTPShouldUsePipelining || config.HTTPShouldUsePipelining;
+    if(_ephemeral) {
+        [self addEphemeralCookies:transport];
+        // The shared cache is persistent, so an ephemeral session never reads it.
+        if(transport.cachePolicy==NSURLRequestReturnCacheDataDontLoad) { [self finish:FBPURLError(NSURLErrorResourceUnavailable, @"resource unavailable", transport.URL)]; return; }
+        transport.cachePolicy=NSURLRequestReloadIgnoringLocalCacheData;
+    }
+    if(_bodyFile && ![transport.HTTPMethod isEqual:@"GET"] && ![transport.HTTPMethod isEqual:@"HEAD"]) {
+        transport.HTTPBodyStream=[NSInputStream inputStreamWithFileAtPath:_bodyFile.path];
+        // Without a length NSURLConnection sends a stream with chunked encoding.
+        if(![transport valueForHTTPHeaderField:@"Content-Length"]) [transport setValue:[NSString stringWithFormat:@"%lld",_countOfBytesExpectedToSend] forHTTPHeaderField:@"Content-Length"];
+    }
+    _connection=[[NSURLConnection alloc] initWithRequest:transport delegate:self startImmediately:NO];
+    if(!_connection) { [self finish:FBPURLError(NSURLErrorUnsupportedURL, @"unsupported URL", request.URL)]; return; }
+    NSURLConnection *connection=_connection;
+    FBPOnNetworkThread(^{ [connection scheduleInRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes]; [connection start]; });
+}
+// The request's own HTTPShouldHandleCookies is NO afterwards: the persistent store must not take part.
+- (void)addEphemeralCookies:(NSMutableURLRequest *)request {
+    NSString *cookies=[_cookieJar headerForURL:request.URL];
+    if(cookies && ![request valueForHTTPHeaderField:@"Cookie"]) [request setValue:cookies forHTTPHeaderField:@"Cookie"];
+    request.HTTPShouldHandleCookies=NO;
+}
+// Runs a transport event now, or after the task's holds are released. A hold is taken while the task is
+// suspended and while the delegate decides about a response or a redirect.
+- (void)deliver:(NSURLConnection *)connection event:(void (^)(void))event { @synchronized(self) {
+    if(_terminal || connection!=_connection) return;
+    if(!_holdCount) { event(); return; }
+    if(!_heldEvents) _heldEvents=[NSMutableArray array];
+    [_heldEvents addObject:[event copy]];
+} }
+- (void)releaseHold { @synchronized(self) {
+    if(_terminal) return;
+    --_holdCount;
+    while(!_holdCount && !_terminal && _heldEvents.count) {
+        void (^event)(void)=[_heldEvents objectAtIndex:0];
+        [_heldEvents removeObjectAtIndex:0];
+        event();
+    }
+} }
+// NSURLConnection behaves differently merely because its delegate implements these, so they are only
+// visible when this task has a use for them.
+- (BOOL)respondsToSelector:(SEL)selector {
+    if(selector==@selector(connection:willSendRequestForAuthenticationChallenge:))
+        return [self.session.delegate respondsToSelector:@selector(URLSession:didReceiveChallenge:completionHandler:)]
+            || [self delegateFor:@selector(URLSession:task:didReceiveChallenge:completionHandler:)];
+    if(selector==@selector(connectionShouldUseCredentialStorage:)) return self.ephemeral;
+    if(selector==@selector(connection:needNewBodyStream:)) return self.bodyFile!=nil;
+    return [super respondsToSelector:selector];
+}
+- (BOOL)connectionShouldUseCredentialStorage:(NSURLConnection *)connection { return NO; }
+- (NSInputStream *)connection:(NSURLConnection *)connection needNewBodyStream:(NSURLRequest *)request { return [NSInputStream inputStreamWithFileAtPath:self.bodyFile.path]; }
+- (NSURLRequest *)connection:(NSURLConnection *)connection willSendRequest:(NSURLRequest *)request redirectResponse:(NSURLResponse *)response { @synchronized(self) {
+    if(_terminal) return nil;
+    if(!response) { _currentRequest=[request copy]; return request; }
+    if(connection!=_connection) return nil; // A connection that the delegate's own redirect replaced.
+    if(_ephemeral) {
+        [_cookieJar storeCookiesFromResponse:response];
+        NSMutableURLRequest *next=[request mutableCopy];
+        [next setValue:nil forHTTPHeaderField:@"Cookie"]; // Belongs to the previous URL.
+        [self addEphemeralCookies:next]; request=next;
+    }
+    if(![self delegateFor:@selector(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:)]) { _currentRequest=[request copy]; return request; }
+    // The answer may come at any time, and blocking here would stall every other connection. Refuse the
+    // redirect for now, which makes the connection deliver the redirect response itself, and hold that
+    // back until the delegate either accepts it as the result or supplies a request to load instead.
+    ++_holdCount;
+    [self performRedirect:request response:(NSHTTPURLResponse *)response completion:^(NSURLRequest *next) { @synchronized(self) {
+        if(_terminal) return;
+        if(next) {
+            FBPOnNetworkThread(^{ [connection cancel]; });
+            [_heldEvents removeAllObjects];
+            if(++_redirectCount>20) { [self finish:FBPURLError(NSURLErrorHTTPTooManyRedirects, @"too many HTTP redirects", next.URL)]; return; }
+            _currentRequest=[next copy];
+            [self startWithRequest:next];
+        } else _response=response;
+        [self releaseHold];
+    } }];
+    return nil;
+} }
+- (void)connection:(NSURLConnection *)connection willSendRequestForAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge {
+    id sender=challenge.sender;
+    BOOL asked=[self performChallenge:challenge completion:^(FBPAuthDisposition disposition, NSURLCredential *credential) {
+        FBPOnNetworkThread(^{
+            @synchronized(self) { if(_terminal || connection!=_connection) return; }
+            switch(disposition) {
+            case FBPAuthUseCredential:
+                if(credential) [sender useCredential:credential forAuthenticationChallenge:challenge];
+                else [sender continueWithoutCredentialForAuthenticationChallenge:challenge];
+                break;
+            case FBPAuthCancel: [self cancel]; break;
+            case FBPAuthRejectProtectionSpace: [sender rejectProtectionSpaceAndContinueWithChallenge:challenge]; break;
+            case FBPAuthDefaultHandling: default: [sender performDefaultHandlingForAuthenticationChallenge:challenge]; break;
+            }
+        });
+    }];
+    if(!asked) [sender performDefaultHandlingForAuthenticationChallenge:challenge];
+}
+- (void)connection:(NSURLConnection *)connection didReceiveResponse:(NSURLResponse *)response { [self deliver:connection event:^{
+    [_cookieJar storeCookiesFromResponse:response];
+    _response=response; _countOfBytesExpectedToReceive=response.expectedContentLength; _countOfBytesReceived=0;
+    [_data setLength:0];
+    if(_fileStream) { [_fileStream close]; _fileStream=[NSOutputStream outputStreamToFileAtPath:_fileURL.path append:NO]; [_fileStream open]; }
+    ++_holdCount;
+    if(![self performResponse:response completion:^(BOOL allow) { if(allow) [self releaseHold]; else [self cancel]; }]) --_holdCount;
+}]; }
+- (void)connection:(NSURLConnection *)connection didReceiveData:(NSData *)data { [self deliver:connection event:^{
+    if(_download) {
+        const uint8_t *p=data.bytes; NSUInteger left=data.length;
+        while(left) {
+            NSInteger n=[_fileStream write:p maxLength:left];
+            if(n<=0) { [self abortWithError:_fileStream.streamError ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil]]; return; }
+            left-=n; p+=n;
+        }
+    } else [_data appendData:data];
+    _countOfBytesReceived+=data.length;
+    if(_download) [self performWrittenBytes:data.length total:_countOfBytesReceived expected:_countOfBytesExpectedToReceive];
+    else [self performData:data];
+}]; }
+- (void)connection:(NSURLConnection *)connection didSendBodyData:(NSInteger)bytes totalBytesWritten:(NSInteger)total totalBytesExpectedToWrite:(NSInteger)expected { [self deliver:connection event:^{
+    _countOfBytesSent=total; if(expected>0) _countOfBytesExpectedToSend=expected;
+    [self performSentBytes:bytes total:total expected:_countOfBytesExpectedToSend];
+}]; }
+- (void)connectionDidFinishLoading:(NSURLConnection *)connection { [self deliver:connection event:^{ [self finish:nil]; }]; }
+- (void)connection:(NSURLConnection *)connection didFailWithError:(NSError *)error { [self deliver:connection event:^{ [self finish:error]; }]; }
+- (NSCachedURLResponse *)connection:(NSURLConnection *)connection willCacheResponse:(NSCachedURLResponse *)cached {
+    if(self.ephemeral) return nil; // Ephemeral: nothing goes to the persistent cache.
+    NSURLRequest *request=self.currentRequest;
+    // Asynchronous answer: store the delegate's version here instead of making the connection wait.
+    BOOL asked=[self performCaching:cached completion:^(NSCachedURLResponse *chosen) { if(chosen) [[NSURLCache sharedURLCache] storeCachedResponse:chosen forRequest:request]; }];
+    return asked ? nil : cached;
+}
 @end
 @implementation FBPURLSessionDataTask @end
 @implementation FBPURLSessionUploadTask @end
 @implementation FBPURLSessionDownloadTask @end
 
+// Maps native sessions and tasks back to their FBP wrappers. Where no delegate has an opinion, each
+// decision method gives the answer native Foundation uses when the method is not implemented.
 @implementation FBPNativeSessionDelegate
+- (FBPURLSessionTask *)wrapper:(id)native { return [self.owner wrapperForNative:native]; }
+// The session-level challenge method has no neutral answer: implementing it keeps the task-level one
+// from being asked. So it is only visible when the client's delegate implements it. The answer is fixed at
+// creation: native code may ask on its internal queue while a thread that holds the owner's monitor waits
+// for that queue in a task factory, so this must not take the monitor.
+- (id)initWithOwner:(FBPURLSession *)owner {
+    if((self=[super init])) { _owner=owner; _handlesSessionChallenges=[owner.delegate respondsToSelector:@selector(URLSession:didReceiveChallenge:completionHandler:)]; }
+    return self;
+}
+- (BOOL)respondsToSelector:(SEL)selector {
+    if(selector==@selector(URLSession:didReceiveChallenge:completionHandler:)) return _handlesSessionChallenges;
+    return [super respondsToSelector:selector];
+}
 - (void)URLSession:(id)s didBecomeInvalidWithError:(NSError *)error { FBPURLSession *owner=self.owner; [owner nativeInvalidated:error]; }
-- (void)URLSession:(id)s task:(id)native didCompleteWithError:(NSError *)error { FBPURLSession *owner=self.owner; FBPURLSessionTask *t=[owner wrapperForNative:native]; [t nativeFinishedWithData:nil location:nil response:[native response] error:error]; }
-- (void)URLSession:(id)s dataTask:(id)native didReceiveData:(NSData *)data { FBPURLSession *owner=self.owner; FBPURLSessionTask *t=[owner wrapperForNative:native]; id d=owner.delegate; if(t && !t.hasCompletion && [d respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)]) [owner enqueue:^{ [d URLSession:(id)owner dataTask:(id)t didReceiveData:data]; }]; }
-- (void)URLSession:(id)s task:(id)native didSendBodyData:(int64_t)bytes totalBytesSent:(int64_t)total totalBytesExpectedToSend:(int64_t)expected { FBPURLSession *owner=self.owner; FBPURLSessionTask *t=[owner wrapperForNative:native]; id d=owner.delegate; if(t && !t.hasCompletion && [d respondsToSelector:@selector(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:)]) [owner enqueue:^{ [d URLSession:(id)owner task:(id)t didSendBodyData:bytes totalBytesSent:total totalBytesExpectedToSend:expected]; }]; }
-- (void)URLSession:(id)s downloadTask:(id)native didWriteData:(int64_t)bytes totalBytesWritten:(int64_t)total totalBytesExpectedToWrite:(int64_t)expected { FBPURLSession *owner=self.owner; FBPURLSessionTask *t=[owner wrapperForNative:native]; id d=owner.delegate; if(t && !t.hasCompletion && [d respondsToSelector:@selector(URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:)]) [owner enqueue:^{ [d URLSession:(id)owner downloadTask:(id)t didWriteData:bytes totalBytesWritten:total totalBytesExpectedToWrite:expected]; }]; }
-- (void)URLSession:(id)s downloadTask:(id)native didFinishDownloadingToURL:(NSURL *)location { [[self.owner wrapperForNative:native] nativeDownloaded:location]; }
+- (void)URLSession:(id)s didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(FBPAuthCompletion)completion {
+    FBPURLSession *owner=self.owner; id d=owner.delegate;
+    if(!d) { completion(FBPAuthDefaultHandling,nil); return; }
+    [owner enqueue:^{ [d URLSession:(id)owner didReceiveChallenge:challenge completionHandler:(id)completion]; }];
+}
+- (void)URLSession:(id)s task:(id)native didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(FBPAuthCompletion)completion {
+    if(![[self wrapper:native] performChallenge:challenge completion:completion]) completion(FBPAuthDefaultHandling,nil);
+}
+- (void)URLSession:(id)s task:(id)native willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completion {
+    FBPURLSessionTask *t=[self wrapper:native];
+    if(t) [t performRedirect:request response:response completion:completion]; else completion(request);
+}
+- (void)URLSession:(id)s dataTask:(id)native didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(FBPResponseDisposition))completion {
+    if(![[self wrapper:native] performResponse:response completion:^(BOOL allow) { completion(allow ? FBPResponseAllow : FBPResponseCancel); }]) completion(FBPResponseAllow);
+}
+- (void)URLSession:(id)s dataTask:(id)native willCacheResponse:(NSCachedURLResponse *)proposed completionHandler:(void (^)(NSCachedURLResponse *))completion {
+    if(![[self wrapper:native] performCaching:proposed completion:completion]) completion(proposed);
+}
+- (void)URLSession:(id)s dataTask:(id)native didReceiveData:(NSData *)data { [[self wrapper:native] performData:data]; }
+- (void)URLSession:(id)s task:(id)native didSendBodyData:(int64_t)bytes totalBytesSent:(int64_t)total totalBytesExpectedToSend:(int64_t)expected { [[self wrapper:native] performSentBytes:bytes total:total expected:expected]; }
+- (void)URLSession:(id)s downloadTask:(id)native didWriteData:(int64_t)bytes totalBytesWritten:(int64_t)total totalBytesExpectedToWrite:(int64_t)expected { [[self wrapper:native] performWrittenBytes:bytes total:total expected:expected]; }
+- (void)URLSession:(id)s downloadTask:(id)native didFinishDownloadingToURL:(NSURL *)location { [[self wrapper:native] nativeDownloaded:location]; }
+- (void)URLSession:(id)s task:(id)native didCompleteWithError:(NSError *)error { [[self wrapper:native] nativeFinishedWithData:nil location:nil response:[native response] error:error]; }
 @end
