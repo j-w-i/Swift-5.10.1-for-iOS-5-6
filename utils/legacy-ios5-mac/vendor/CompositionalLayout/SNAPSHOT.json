@@ -1,13 +1,11 @@
 {
   "authored": {
-    "protocolExports": {
-      "IBPCompositionalLayoutProtocolExports.m": "fa9a3c803f1acc8a2aa7eff93c2eb8cb97528f153b542df7a847bbf168360c5d"
-    },
-    "shims": {
-      "DDTraitCollection.h": "b4e313a4dc9bb994dab071d459c3ef6cdf6378da13b201e26b82e449d6069638",
-      "UIView+DDTraitCollection.h": "c14e3a920223c364209d78a5ac55d801568c9a6276c71e566cf7608c944bfcb5",
-      "UIViewController+DDTraitCollection.h": "407d2adcd039e57bf4b5a868c09c51698b0b3506794e4ef3e12a1e9e365a1f84"
-    }
+    "IBPCompositionalLayoutProtocolExports.m": "22160c1be9634c57904296642b006be000d453a9efe79892209b883824acb8d9",
+    "IBPCompositionalSectionRecord.h": "9c99e38d48d0867562109cf602d477af2496b61c2c9416d711b5b3bd1a608bc6",
+    "IBPCompositionalSectionRecord.m": "5390d63bf95d4cf75fa45ebcb6916ff64f2658ed04a0719baa5776f38f35a34f",
+    "IBPCompositionalVisibleItem.h": "29b274b9e0b29377c3c2ec3cae43cd7a18b213d8b5a87118c1a91b174236bb21",
+    "IBPCompositionalVisibleItem.m": "fbf6e435331d10e62dc30ff29f6e416a964310ad3bb4076132729e4cd718ec25",
+    "IBPDirectionalEdgeInsetsCoding.m": "f4916da8f75566a49b627a84be4efd2bc730e4ed696dcfbb8e72a1ef4ac189fc"
   },
   "buildDependencies": {
     "PSTCollectionView": "utils/legacy-ios5-mac/vendor/PSTCollectionView (MIT, Peter Steinberger); not part of this snapshot and not redistributed by this package."
@@ -15,7 +13,7 @@
   "omittedComponents": [
     {
       "component": "DDTraitCollection",
-      "consequence": "NSCollectionLayoutEnvironment.traitCollection is unavailable/ nil.",
+      "consequence": "NSCollectionLayoutEnvironment.traitCollection comes from UIKit (iOS 8+) or from the UIKit backports runtime.",
       "files": [
         "DDTraitCollection.h",
         "DDTraitCollection.m",
@@ -27,16 +25,17 @@
         "UIViewController+DDTraitCollection.m"
       ],
       "reason": "Files carry \"Copyright (c) 2015 Delta Dog. All rights reserved.\"; no licence grant in the files, the upstream MIT LICENSE (Kishikawa Katsumi) or README. Licence could not be established, so the component is not redistributed.",
-      "replacement": "shims/ contains three reconstructed opaque forward declarations that are authored for this toolchain, not Delta Dog text."
+      "replacement": "None. patches/0002 types the environment's traitCollection as UITraitCollection."
     }
   ],
   "patches": {
-    "0001-legacy-ios5-runtime.patch": "08134bf3bbc8a5c39e5228818dbb9bae6ea3d1bb51da6b0174c6277629c01ec3"
+    "0001-legacy-ios5-runtime.patch": "08134bf3bbc8a5c39e5228818dbb9bae6ea3d1bb51da6b0174c6277629c01ec3",
+    "0002-native-layout-semantics.patch": "786bfdfb96af7a3cd27d2b6f9c3b7ded726bb0d5de8418f7a41fde143a0be6ff"
   },
   "records": {
     "LICENSE": "badf881e1857558371089efb391e97b92ce324710e3b4b9570dedf1a6eae1a3a",
-    "STATUS.md": "780351dc0d4522d4b03e5a6a2d0a7b412e71850f254667a4e6ec80394c386788",
-    "THIRD-PARTY-NOTICES.md": "45b628c968823ca310a612b2f37b8a52aab32f8baab851d84de25f7ef6d5149b"
+    "STATUS.md": "fc03bed5278ae68ed5bb6ae2829c7f474f84421a5994d4e13491fbc93fd9b279",
+    "THIRD-PARTY-NOTICES.md": "b02cef1d8ee372d9a60edf8e9df0d7a498a2855e601ea60e43a3cfc5a05464b4"
   },
   "upstream": {
     "commit": "9e5348623ec2119e9dbe845a0f7d8f5fb0672729",

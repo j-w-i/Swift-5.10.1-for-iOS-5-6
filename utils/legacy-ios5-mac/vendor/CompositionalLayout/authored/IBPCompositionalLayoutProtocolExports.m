@@ -1,10 +1,9 @@
 // Authored for the legacy iOS 5 toolchain; not part of the upstream backport.
 //
 // Clang emits Objective-C protocol metadata only when a translation unit refers
-// to the protocol identity. The upstream sources declare
-// IBPNSCollectionLayoutVisibleItem, but nothing in the component conforms to it,
-// so without this file the protocol object would be absent from the image and
-// Swift's protocol casts would have no runtime identity. The importer maps the
+// to the protocol identity. Without it, Swift's protocol casts have no runtime
+// identity to compare with, so do not depend on which classes happen to conform
+// or mention a protocol. The importer maps the
 // public UIKit protocols onto these runtime protocol names, so make all three
 // identities explicit. The functions are never called; they exist so the
 // metadata is emitted and retained (the linker keeps a dead-stripped protocol

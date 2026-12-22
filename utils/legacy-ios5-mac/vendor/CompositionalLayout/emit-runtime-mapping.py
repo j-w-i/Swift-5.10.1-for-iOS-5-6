@@ -9,7 +9,7 @@ compiler-side mapping and its tests consume.
 
 Checks (failures are build failures, not warnings):
   * every mapped class/metaclass, protocol object and C symbol is defined in the
-  * archive;
+    archive;
   * no class defined in this archive has a public UIKit name, so nothing can
     replace a native UIKit class at runtime (two classes are always a bug);
   * the capability filter lists the members the backport does not implement.
@@ -54,6 +54,8 @@ C_SYMBOLS = (
      'kind': 'extern const NSDirectionalEdgeInsets'},
     {'public': 'NSStringFromDirectionalEdgeInsets',
      'runtime': 'IBPNSStringFromDirectionalEdgeInsets', 'kind': 'C function'},
+    {'public': 'NSDirectionalEdgeInsetsFromString',
+     'runtime': 'IBPNSDirectionalEdgeInsetsFromString', 'kind': 'C function'},
 )
 # Implemented without runtime symbols: struct/typedefs and inline helpers are
 # compiled into the client; enums are pure compile-time values.
@@ -71,26 +73,20 @@ TYPES = (
 # Public API present in the iOS 13 family that the runtime does not implement.
 # The compiler gating must keep these unavailable for a legacy iOS 5 target.
 UNIMPLEMENTED = (
-    {'member': 'NSCollectionLayoutEnvironment.traitCollection',
-     'reason': 'No UITraitCollection class below iOS 8; the upstream UITraitCollection '
-               'shim (DDTraitCollection) is omitted for licence reasons. The runtime '
-               'object leaves the value nil.'},
-    {'member': 'NSCollectionLayoutSection.visibleItemsInvalidationHandler',
-     'reason': 'Stored by the backport but never invoked; no NSCollectionLayoutVisibleItem '
-               'objects are produced.'},
     {'member': 'NSCollectionLayoutGroup.visualDescription',
-     'reason': 'Returns an empty string in the backport (displayed as a stub), not the '
-               'native ASCII description.'},
-    {'member': 'NSDirectionalEdgeInsetsFromString',
-     'reason': 'Not implemented by the backport.'},
-    {'member': 'NSValue valueWithDirectionalEdgeInsets: / directionalEdgeInsetsValue',
-     'reason': 'Not implemented by the backport.'},
-    {'member': 'NSCoder encodeDirectionalEdgeInsets:forKey: / decodeDirectionalEdgeInsetsForKey:',
-     'reason': 'Not implemented by the backport.'},
+     'reason': 'Returns an empty string in the backport, not the native ASCII description, '
+               'whose format is not documented.'},
     {'member': 'declarations introduced after iOS 13.0',
      'reason': 'Out of scope: contentInsetsReference (14.0), supplementaryContentInsetsReference '
                '(16.0), orthogonalScrollingProperties (17.0), uniformAcrossSiblings APIs (17.0), '
                'repeatingSubitem:count: (16.0), UIContentInsetsReference.'},
+)
+# Implemented by the runtime under their public selectors: categories of Foundation
+# classes, added at load time only where UIKit does not provide them (iOS 11).
+CATEGORY_METHODS = (
+    {'class': 'NSValue', 'selectors': ['valueWithDirectionalEdgeInsets:', 'directionalEdgeInsetsValue']},
+    {'class': 'NSCoder', 'selectors': ['encodeDirectionalEdgeInsets:forKey:',
+                                       'decodeDirectionalEdgeInsetsForKey:']},
 )
 # Internal implementation classes. They are exported because Objective-C needs
 # them, but the importer must never map a public UIKit name onto them.
@@ -99,6 +95,9 @@ INTERNAL_CLASSES = (
     'IBPCollectionCompositionalLayoutSolverResult',
     'IBPCollectionViewOrthogonalScrollerEmbeddedScrollView',
     'IBPCollectionViewOrthogonalScrollerSectionController',
+    'IBPCompositionalSectionRecord',
+    'IBPCompositionalVisibleItem',
+    'IBPDirectionalEdgeInsetsMethods',
     'IBPNSCollectionLayoutContainer',
     'IBPNSCollectionLayoutEnvironment',
 )
@@ -176,6 +175,7 @@ def main():
         'protocols': protocols,
         'cSymbols': c_symbols,
         'types': list(TYPES),
+        'categoryMethods': list(CATEGORY_METHODS),
         'unimplemented': list(UNIMPLEMENTED),
         'internalClassesNotToMap': list(INTERNAL_CLASSES),
         'collectionRuntimeDependency': 'utils/legacy-ios5-mac/vendor/PSTCollectionView '

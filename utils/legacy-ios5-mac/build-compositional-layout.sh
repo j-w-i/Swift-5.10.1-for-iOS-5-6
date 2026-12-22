@@ -30,7 +30,7 @@ done
 [ -d "$SDK" ] && [ -x "$CLANG" ] && [ -x "$AR" ] || fail 'Missing SDK, clang or archive tool.'
 [ -x "$PATCH_TOOL" ] || fail 'Missing patch tool (set PATCH to an absolute patch executable).'
 [ -x "$PY" ] || fail 'Missing python3 (set PYTHON to an absolute interpreter).'
-[ -d "$SRC/upstream" ] && [ -d "$SRC/shims" ] && [ -d "$SRC/patches" ] || fail "Incomplete vendor snapshot: $SRC"
+[ -d "$SRC/upstream" ] && [ -d "$SRC/authored" ] && [ -d "$SRC/patches" ] || fail "Incomplete vendor snapshot: $SRC"
 [ ! -e "$OUT" ] && [ ! -L "$OUT" ] || fail "Refusing existing output: $OUT"
 # Deterministic archive metadata; also required by the rest of the pipeline.
 export ZERO_AR_DATE=1
@@ -47,7 +47,7 @@ fi
 [[ "$NM" = /* && -x "$NM" ]] || fail 'Set NM to an absolute nm executable.'
 
 # Refuse a modified vendor tree: SNAPSHOT.json hash-binds the verbatim upstream
-# files, the patches, and the authored/shims files. Drift is a build error, never
+# files, the patches, and the authored files. Drift is a build error, never
 # a silently different runtime.
 "$PY" - "$SRC" <<'PY'
 import hashlib, json, pathlib, sys
@@ -65,9 +65,7 @@ def verify(group):
 verify({('upstream/' + name): digest
         for name, digest in snapshot['verbatimUpstream'].items()})
 verify({('patches/' + name): digest for name, digest in snapshot['patches'].items()})
-verify({('shims/' + name): digest for name, digest in snapshot['authored']['shims'].items()})
-verify({('authored/' + name): digest
-        for name, digest in snapshot['authored']['protocolExports'].items()})
+verify({('authored/' + name): digest for name, digest in snapshot['authored'].items()})
 for name, digest in snapshot['records'].items():
     path = src / name
     if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
@@ -75,18 +73,16 @@ for name, digest in snapshot['records'].items():
 PY
 
 # Stage the verbatim MIT snapshot, then apply the documented legacy-toolchain
-# patch. The vendored upstream/ tree itself is never edited.
+# patches in order. The vendored upstream/ tree itself is never edited.
 cp -R "$SRC/upstream/." "$OUT/sources/"
 for patch in "$SRC"/patches/*.patch; do
   [ -s "$patch" ] || fail "Empty patch: $patch"
   printf 'Applying %s\n' "$(basename -- "$patch")"
-  ( cd "$OUT/sources" && "$PATCH_TOOL" -p1 --batch --forward < "$patch" ) > "$OUT/logs/patch.log" 2>&1 \
+  ( cd "$OUT/sources" && "$PATCH_TOOL" -p1 --batch --forward < "$patch" ) >> "$OUT/logs/patch.log" 2>&1 \
     || { tail -20 "$OUT/logs/patch.log" >&2; fail "Patch failed: $(basename -- "$patch")"; }
 done
-# Reconstructed declaration shims for the omitted unlicensed component, and the
-# authored protocol-identity TU. Neither file is upstream text.
-cp "$SRC"/shims/*.h "$OUT/sources/"
-cp "$SRC"/authored/*.m "$OUT/sources/"
+# Files written for this toolchain; none of them is upstream text.
+cp "$SRC"/authored/*.[hm] "$OUT/sources/"
 # A patch that silently stops applying must fail the build, not map a different
 # runtime. Guard on the exact behaviour the contract assumes.
 if grep -R -q '@available(iOS 13' "$OUT/sources"; then
@@ -154,7 +150,6 @@ manifest = {
     # tool is recorded by path, and the resulting archive is hash-bound below.
     'patches': tree(src / 'patches'),
     'vendorSnapshotSHA256': tree(src / 'upstream'),
-    'shimsSHA256': tree(src / 'shims'),
     'authoredSHA256': tree(src / 'authored'),
     # The overlay JSON necessarily contains build-local absolute paths for the
     # VFS roots, so only the generated declaration text is hash-bound.

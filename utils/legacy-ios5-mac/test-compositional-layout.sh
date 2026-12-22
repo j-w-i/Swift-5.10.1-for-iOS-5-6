@@ -2,12 +2,15 @@
 # Compile the compositional-layout runtime twice, prove the archive, mapping and
 # manifests are deterministic, audit every mapped symbol and the class hierarchy,
 # and (with CRT_ARCHIVE and PST_ARCHIVE set) link the integrated UIKit probe and
-# run the image-level initializer/Thumb-pointer audits.
+# run the image-level initializer/Thumb-pointer audits. With HOST_OBJC_CC set, also
+# run the layout's behaviour tests on this host.
 #
 # Usage: test-compositional-layout.sh SDK CLANG AR NM OUT
 # OUT must not exist; its parent must exist. Set CRT_ARCHIVE (toolchain
 # compiler-rt builtins for armv7 iOS 5) and PST_ARCHIVE
-# (.../libswiftLegacyCollectionView.a) to enable the link probe.
+# (.../libswiftLegacyCollectionView.a) to enable the link probe. HOST_OBJC_CC is an
+# Objective-C compiler (ARC, blocks) that links GNUstep Foundation; see
+# vendor/CompositionalLayout/tests/run-behavior-tests.sh.
 set -euo pipefail
 [ "$#" = 5 ] || { echo 'Usage: test-compositional-layout.sh SDK CLANG AR NM OUT' >&2; exit 64; }
 SDK=$1; CLANG=$2; AR=$3; NM=$4; OUT=$5
@@ -75,8 +78,13 @@ assert 'objc_allocateClassPair' not in detailed, 'runtime synthesises classes'
 
 # The capability filter is part of the contract; gating consumes it verbatim.
 unimplemented = ' | '.join(entry['member'] for entry in mapping['unimplemented'])
-for required in ('traitCollection', 'visibleItemsInvalidationHandler', 'visualDescription'):
+for required in ('visualDescription', 'declarations introduced after iOS 13.0'):
     assert required in unimplemented, 'capability filter lost ' + required
+for implemented in ('traitCollection', 'visibleItemsInvalidationHandler', 'NSDirectionalEdgeInsetsFromString',
+                    'NSValue', 'NSCoder'):
+    assert implemented not in unimplemented, 'capability filter still denies ' + implemented
+for name in mapping['internalClassesNotToMap']:
+    assert '_OBJC_CLASS_$_' + name in defined, 'missing internal class ' + name
 assert mapping['nativeDelegation'].startswith('disabled'), 'native delegation not disabled'
 print('PASS: %d classes, %d protocols, %d C symbols exported; no public-named class; '
       'no native compositional reference; PST runtime referenced'
@@ -106,7 +114,14 @@ if bash "$HERE/build-compositional-layout.sh" "$SDK" "$CLANG" "$AR" "$OUT/one" >
   echo 'FAIL: builder accepted a stale output directory' >&2; exit 1
 fi
 
-# 5. Integrated link probe: this is the link the pipeline performs for a 5.x
+# 5. Behaviour of the staged sources, with exact expected geometry.
+if [ -z "${HOST_OBJC_CC:-}" ]; then
+  echo 'SKIP: behaviour tests need HOST_OBJC_CC'
+else
+  bash "$HERE/vendor/CompositionalLayout/tests/run-behavior-tests.sh" "$HOST_OBJC_CC" "$OUT/one/sources" "$OUT/behavior"
+fi
+
+# 6. Integrated link probe: this is the link the pipeline performs for a 5.x
 #    deployment target (PST archive + compositional archive + compiler-rt
 #    builtins force-loaded into libswiftUIKit), so verify the image metadata.
 if [ -z "${CRT_ARCHIVE:-}" ] || [ -z "${PST_ARCHIVE:-}" ]; then

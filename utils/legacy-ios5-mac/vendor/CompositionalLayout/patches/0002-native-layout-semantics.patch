@@ -1,0 +1,2596 @@
+--- a/IBPCollectionCompositionalLayoutSolver.h
++++ b/IBPCollectionCompositionalLayoutSolver.h
+@@ -1,28 +1,32 @@
+ #import <UIKit/UIKit.h>
+-#import "UIViewController+DDTraitCollection.h"
+-#import "UIView+DDTraitCollection.h"
+-#import "DDTraitCollection.h"
++#import "IBPNSDirectionalEdgeInsets.h"
+ 
++@class IBPCollectionCompositionalLayoutSolverResult;
+ @class IBPNSCollectionLayoutContainer;
+-@class IBPNSCollectionLayoutItem;
+ @class IBPNSCollectionLayoutSection;
+-@class IBPUICollectionViewCompositionalLayoutConfiguration;
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
++/// Resolves one group of a section. The layout repeats the result for as many
++/// groups as the section's items need. All frames are relative to the section's
++/// content origin before the section's own contentInsets are applied.
+ @interface IBPCollectionCompositionalLayoutSolver : NSObject
+ 
+ @property (nonatomic, readonly, copy) IBPNSCollectionLayoutSection *layoutSection;
++/// Frame of the first group, inside contentInsets and groupOutsets.
+ @property (nonatomic, readonly) CGRect layoutFrame;
++/// The section's contentInsets with fractional values resolved.
++@property (nonatomic, readonly) IBPNSDirectionalEdgeInsets contentInsets;
++/// Space the section group's edgeSpacing reserves around every group.
++@property (nonatomic, readonly) IBPNSDirectionalEdgeInsets groupOutsets;
++/// The first group's items in order. Never empty unless the group is.
++@property (nonatomic, readonly, copy) NSArray<IBPCollectionCompositionalLayoutSolverResult *> *results;
+ 
+ + (instancetype)solverWithLayoutSection:(IBPNSCollectionLayoutSection *)section
+                         scrollDirection:(UICollectionViewScrollDirection)scrollDirection;
+ 
+ - (void)solveForContainer:(IBPNSCollectionLayoutContainer *)container
+-          traitCollection:(DDTraitCollection *)traitCollection;
+-
+-- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath;
+-- (IBPNSCollectionLayoutItem *)layoutItemAtIndexPath:(NSIndexPath *)indexPath;
++          traitCollection:(nullable UITraitCollection *)traitCollection;
+ 
+ @end
+ 
+--- a/IBPCollectionCompositionalLayoutSolver.m
++++ b/IBPCollectionCompositionalLayoutSolver.m
+@@ -9,18 +9,60 @@
+ #import "IBPNSCollectionLayoutSection_Private.h"
+ #import "IBPNSCollectionLayoutSize_Private.h"
+ #import "IBPNSCollectionLayoutSpacing.h"
+-#import "UIViewController+DDTraitCollection.h"
+-#import "UIView+DDTraitCollection.h"
+-#import "DDTraitCollection.h"
++
++/// An item's edge spacing along one axis. A flexible edge stores its minimum.
++typedef struct {
++    CGFloat leading, trailing;
++    BOOL leadingIsFlexible, trailingIsFlexible;
++} IBPAxisSpacing;
++
++/// One subitem placed along the group's axis.
++typedef struct {
++    NSUInteger subitem;
++    CGFloat extent;
++    IBPAxisSpacing spacing;
++} IBPPlacement;
++
++static IBPAxisSpacing IBPEdgeSpacingAlongAxis(IBPNSCollectionLayoutItem *item, BOOL horizontal) {
++    IBPNSCollectionLayoutEdgeSpacing *edges = item.edgeSpacing;
++    IBPNSCollectionLayoutSpacing *leading = horizontal ? edges.leading : edges.top;
++    IBPNSCollectionLayoutSpacing *trailing = horizontal ? edges.trailing : edges.bottom;
++    return (IBPAxisSpacing){leading.spacing, trailing.spacing, leading.isFlexibleSpacing, trailing.isFlexibleSpacing};
++}
++
++/// contentInsets are ignored on an axis with an estimated dimension.
++static IBPNSDirectionalEdgeInsets IBPApplicableInsets(IBPNSCollectionLayoutItem *item) {
++    IBPNSDirectionalEdgeInsets insets = item.contentInsets;
++    if (item.layoutSize.widthDimension.isEstimated) insets.leading = insets.trailing = 0;
++    if (item.layoutSize.heightDimension.isEstimated) insets.top = insets.bottom = 0;
++    return insets;
++}
++
++/// Extents are whole points in most layouts; compare them that way so rounding in
++/// fractional dimensions (three thirds of a width) never drops the last item.
++static BOOL IBPFits(CGFloat extent, CGFloat available) {
++    return floor(extent) <= floor(available) || extent - available < 0.01;
++}
++
++static CGFloat IBPExtent(CGSize size, BOOL horizontal) {
++    return horizontal ? size.width : size.height;
++}
++
++/// Offset of an item on the axis its group does not lay out along.
++static CGFloat IBPCrossOffset(IBPAxisSpacing spacing, CGFloat extent, CGFloat available) {
++    CGFloat leftover = available - spacing.leading - extent - spacing.trailing;
++    if (leftover <= 0 || !spacing.leadingIsFlexible) return spacing.leading;
++    return spacing.leading + (spacing.trailingIsFlexible ? leftover / 2 : leftover);
++}
+ 
+ @interface IBPCollectionCompositionalLayoutSolver()
+ 
+ @property (nonatomic, readwrite, copy) IBPNSCollectionLayoutSection *layoutSection;
+ @property (nonatomic) UICollectionViewScrollDirection scrollDirection;
+-
+-@property (nonatomic) CGRect layoutFrame;
+-@property (nonatomic) CGRect contentFrame;
+-@property (nonatomic) NSMutableArray<IBPCollectionCompositionalLayoutSolverResult *> *results;
++@property (nonatomic, readwrite) CGRect layoutFrame;
++@property (nonatomic, readwrite) IBPNSDirectionalEdgeInsets contentInsets;
++@property (nonatomic, readwrite) IBPNSDirectionalEdgeInsets groupOutsets;
++@property (nonatomic, readwrite, copy) NSArray<IBPCollectionCompositionalLayoutSolverResult *> *results;
+ 
+ @end
+ 
+@@ -37,390 +79,186 @@
+     if (self) {
+         self.layoutSection = section;
+         self.scrollDirection = scrollDirection;
+-
+-        self.layoutFrame = CGRectZero;
+-        self.contentFrame = CGRectZero;
+-        self.results = [[NSMutableArray alloc] init];
++        self.results = @[];
+     }
+     return self;
+ }
+ 
+-- (void)solveForContainer:(IBPNSCollectionLayoutContainer *)container traitCollection:(DDTraitCollection *)traitCollection {
+-    CGSize collectionContentSize = container.effectiveContentSize;
+-
+-    IBPNSDirectionalEdgeInsets sectionContentInsets = self.layoutSection.contentInsets;
+-    IBPNSCollectionLayoutContainer *sectionContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:collectionContentSize
+-                                                                                                     contentInsets:sectionContentInsets];
++- (void)solveForContainer:(IBPNSCollectionLayoutContainer *)container traitCollection:(UITraitCollection *)traitCollection {
+     IBPNSCollectionLayoutSection *section = self.layoutSection;
+     IBPNSCollectionLayoutGroup *group = section.group;
++    IBPNSCollectionLayoutContainer *sectionContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:container.effectiveContentSize
++                                                                                                     contentInsets:section.contentInsets];
++    self.contentInsets = sectionContainer.effectiveContentInsets;
++
++    CGSize groupSize = [group.layoutSize effectiveSizeForContainer:sectionContainer];
++    NSArray<IBPCollectionCompositionalLayoutSolverResult *> *results = [self resultsForGroup:group size:&groupSize traitCollection:traitCollection];
++
++    // Groups repeat along one axis, where flexible spacing has nothing to share
++    // out and stays at its minimum; across it, flexible spacing aligns the group.
++    BOOL vertical = self.scrollDirection == UICollectionViewScrollDirectionVertical;
++    CGSize available = sectionContainer.effectiveContentSize;
++    IBPAxisSpacing horizontalSpacing = IBPEdgeSpacingAlongAxis(group, YES);
++    IBPAxisSpacing verticalSpacing = IBPEdgeSpacingAlongAxis(group, NO);
++    IBPNSDirectionalEdgeInsets outsets = IBPNSDirectionalEdgeInsetsMake(verticalSpacing.leading, horizontalSpacing.leading,
++                                                                        verticalSpacing.trailing, horizontalSpacing.trailing);
++    if (!section.scrollsOrthogonally) {
++        if (vertical) {
++            outsets.leading = IBPCrossOffset(horizontalSpacing, groupSize.width, available.width);
++        } else {
++            outsets.top = IBPCrossOffset(verticalSpacing, groupSize.height, available.height);
++        }
++    }
++    self.groupOutsets = outsets;
+ 
+-    CGSize groupContentSize = [group.layoutSize effectiveSizeForContainer:sectionContainer];
+-    IBPNSCollectionLayoutContainer *groupContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:groupContentSize
+-                                                                                                   contentInsets:group.contentInsets];
+-    CGRect layoutFrame = self.layoutFrame;
+-    layoutFrame.origin.x += sectionContentInsets.leading;
+-    layoutFrame.origin.y += sectionContentInsets.top;
+-    layoutFrame.size = groupContentSize;
+-    self.layoutFrame = layoutFrame;
+-
+-    CGRect contentFrame = self.contentFrame;
+-    contentFrame.origin = layoutFrame.origin;
+-    self.contentFrame = contentFrame;
+-
+-    [self solveGroup:group forContainer:groupContainer containerFrame:layoutFrame traitCollection:traitCollection];
++    CGPoint origin = CGPointMake(self.contentInsets.leading + outsets.leading, self.contentInsets.top + outsets.top);
++    self.layoutFrame = (CGRect){origin, groupSize};
++    for (IBPCollectionCompositionalLayoutSolverResult *result in results) {
++        result.frame = CGRectOffset(result.frame, origin.x, origin.y);
++    }
++    self.results = results;
+ }
+ 
+-- (void)solveGroup:(IBPNSCollectionLayoutGroup *)group forContainer:(IBPNSCollectionLayoutContainer *)container
+-    containerFrame:(CGRect)containerFrame traitCollection:(DDTraitCollection *)traitCollection {
+-    __block CGRect contentFrame = self.contentFrame;
+-    contentFrame.origin.x += container.contentInsets.leading;
+-    contentFrame.origin.y += container.contentInsets.top;
+-
+-    CGFloat interItemFixedSpacing = 0;
+-    if (group.interItemSpacing.isFixedSpacing) {
+-        interItemFixedSpacing = group.interItemSpacing.spacing;
+-    }
+-    CGFloat interItemFlexibleSpacing = 0;
+-    BOOL hasInterItemFlexibleSpacing = group.interItemSpacing.isFlexibleSpacing;
+-    if (hasInterItemFlexibleSpacing) {
+-        interItemFlexibleSpacing = group.interItemSpacing.spacing;
+-    }
++/// Lays out a group of *size and returns its items relative to the group's origin.
++/// Estimated dimensions of *size are replaced by the extent the contents need.
++- (NSArray<IBPCollectionCompositionalLayoutSolverResult *> *)resultsForGroup:(IBPNSCollectionLayoutGroup *)group
++                                                                        size:(CGSize *)size
++                                                             traitCollection:(UITraitCollection *)traitCollection {
++    IBPNSCollectionLayoutContainer *container = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:*size
++                                                                                              contentInsets:IBPApplicableInsets(group)];
++    CGPoint origin = CGPointMake(container.effectiveContentInsets.leading, container.effectiveContentInsets.top);
++    CGSize contentSize = container.effectiveContentSize;
++    NSMutableArray<IBPCollectionCompositionalLayoutSolverResult *> *results = [[NSMutableArray alloc] init];
+ 
+     if (group.isCustomGroup) {
+         IBPNSCollectionLayoutEnvironment *environment = [[IBPNSCollectionLayoutEnvironment alloc] init];
+         environment.container = container;
+         environment.traitCollection = traitCollection;
+-
+-        NSArray<IBPNSCollectionLayoutGroupCustomItem *> *items = group.customGroupItemProvider(environment);
+-        for (IBPNSCollectionLayoutGroupCustomItem *item in items) {
+-            CGRect customFrame = item.frame;
+-            customFrame.origin.x += contentFrame.origin.x;
+-            customFrame.origin.y += contentFrame.origin.y;
+-
+-            [self.results addObject:[IBPCollectionCompositionalLayoutSolverResult resultWithLayoutItem:nil frame:customFrame]];
++        for (IBPNSCollectionLayoutGroupCustomItem *item in group.customGroupItemProvider(environment)) {
++            IBPCollectionCompositionalLayoutSolverResult *result =
++                [IBPCollectionCompositionalLayoutSolverResult resultWithLayoutItem:nil frame:CGRectOffset(item.frame, origin.x, origin.y)];
++            result.zIndex = item.zIndex;
++            [results addObject:result];
+         }
+-        return;
++        return results;
+     }
+-    if (group.count > 0) {
+-        IBPNSCollectionLayoutItem *item = group.subitems[0];
+-        IBPNSDirectionalEdgeInsets contentInsets = item.contentInsets;
+-
+-        contentFrame.origin.x += item.edgeSpacing.leading.spacing;
+-        contentFrame.origin.y += item.edgeSpacing.top.spacing;
+ 
++    NSArray<IBPNSCollectionLayoutItem *> *subitems = group.subitems;
++    NSUInteger subitemCount = subitems.count;
++    if (subitemCount == 0) return results;
++
++    BOOL horizontal = group.isHorizontalGroup;
++    CGFloat available = IBPExtent(contentSize, horizontal);
++    IBPNSCollectionLayoutDimension *mainDimension = horizontal ? group.layoutSize.widthDimension : group.layoutSize.heightDimension;
++    IBPNSCollectionLayoutDimension *crossDimension = horizontal ? group.layoutSize.heightDimension : group.layoutSize.widthDimension;
++    CGFloat interItemSpacing = group.interItemSpacing.spacing;
++
++    // Resolve each distinct subitem once; a repeated subitem reuses its result.
++    NSMutableData *sizeStorage = [NSMutableData dataWithLength:subitemCount * sizeof(CGSize)];
++    CGSize *sizes = sizeStorage.mutableBytes;
++    NSMutableArray<NSArray<IBPCollectionCompositionalLayoutSolverResult *> *> *nestedResults = [NSMutableArray arrayWithCapacity:subitemCount];
++    for (NSUInteger i = 0; i < subitemCount; i++) {
++        IBPNSCollectionLayoutItem *item = [subitems objectAtIndex:i];
+         CGSize itemSize = [item.layoutSize effectiveSizeForContainer:container];
+-        IBPNSCollectionLayoutContainer *itemContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:itemSize contentInsets:contentInsets];
+-
++        if (group.count > 0) {
++            // N equal slots; an item's own size along the axis is ignored.
++            IBPAxisSpacing spacing = IBPEdgeSpacingAlongAxis(item, horizontal);
++            CGFloat slot = (available - interItemSpacing * (group.count - 1)) / group.count - spacing.leading - spacing.trailing;
++            if (horizontal) itemSize.width = slot; else itemSize.height = slot;
++        }
++        itemSize = CGSizeMake(MAX(0, itemSize.width), MAX(0, itemSize.height));
++        NSArray *nested = @[];
+         if (item.isGroup) {
+-            IBPNSCollectionLayoutGroup *nestedGroup = (IBPNSCollectionLayoutGroup *)item;
+-
+-            if (group.isHorizontalGroup) {
+-                if (floor(CGRectGetMaxX(contentFrame)) > floor(CGRectGetMaxX(containerFrame))) {
+-                    return;
+-                }
+-                itemSize.width = (CGRectGetWidth(containerFrame) - interItemFixedSpacing * (group.count - 1)) / group.count;
+-            }
+-            if (group.isVerticalGroup) {
+-                if (floor(CGRectGetMaxX(contentFrame)) > floor(CGRectGetMaxX(containerFrame))) {
+-                    return;
+-                }
+-                itemSize.height = (CGRectGetHeight(containerFrame) - interItemFixedSpacing * (group.count - 1)) / group.count;
+-            }
+-
+-            CGRect nestedContainerFrame = containerFrame;
+-            nestedContainerFrame.origin = contentFrame.origin;
+-            nestedContainerFrame.size = itemSize;
+-
+-            for (NSInteger i = 0; i < group.count; i++) {
+-                self.contentFrame = contentFrame;
+-                [self solveGroup:nestedGroup forContainer:itemContainer containerFrame:nestedContainerFrame traitCollection:traitCollection];
+-
+-                if (group.isHorizontalGroup) {
+-                    contentFrame.origin.x += interItemFixedSpacing + itemSize.width;
+-                }
+-                if (group.isVerticalGroup) {
+-                    contentFrame.origin.y += interItemFixedSpacing + itemSize.height;
+-                }
+-            }
+-
+-            return;
++            nested = [self resultsForGroup:(IBPNSCollectionLayoutGroup *)item size:&itemSize traitCollection:traitCollection];
+         }
++        [nestedResults addObject:nested];
++        sizes[i] = itemSize;
++    }
+ 
+-        if (group.isHorizontalGroup) {
+-            if (floor(CGRectGetMaxX(contentFrame)) > floor(CGRectGetMaxX(containerFrame))) {
+-                return;
+-            }
+-
+-            itemSize.width = (CGRectGetWidth(containerFrame) - interItemFixedSpacing * (group.count - 1)) / group.count;
+-            contentFrame.size = itemSize;
+-
+-            for (NSInteger i = 0; i < group.count; i++) {
+-                CGRect cellFrame = UIEdgeInsetsInsetRect(contentFrame, UIEdgeInsetsMake(contentInsets.top, contentInsets.leading, contentInsets.bottom, contentInsets.trailing));
+-                if (i > 0) {
+-                    cellFrame.origin.x += item.edgeSpacing.trailing.spacing;
+-                    cellFrame.size.width -= item.edgeSpacing.trailing.spacing;
+-                }
+-                [self.results addObject:[IBPCollectionCompositionalLayoutSolverResult resultWithLayoutItem:item frame:cellFrame]];
+-                contentFrame.origin.x += interItemFixedSpacing + CGRectGetWidth(contentFrame);
+-            }
++    // Repeat the subitems until the group is full. The first one is always placed,
++    // even when it is larger than the group. An estimated extent does not limit the
++    // group yet, so there every subitem is placed at least once.
++    NSMutableData *placementStorage = [NSMutableData data];
++    NSUInteger placed = 0;
++    NSUInteger required = mainDimension.isEstimated ? subitemCount : 1;
++    CGFloat position = 0, cycleStart = 0;
++    while (group.count > 0 ? placed < (NSUInteger)group.count : YES) {
++        NSUInteger subitem = placed % subitemCount;
++        IBPPlacement placement = {subitem, IBPExtent(sizes[subitem], horizontal),
++                                  IBPEdgeSpacingAlongAxis([subitems objectAtIndex:subitem], horizontal)};
++        CGFloat end = position + placement.spacing.leading + placement.extent + placement.spacing.trailing;
++        if (group.count == 0 && placed >= required && !IBPFits(end, available)) break;
++        [placementStorage appendBytes:&placement length:sizeof(placement)];
++        position = end + interItemSpacing;
++        placed++;
++        if (group.count == 0 && placed % subitemCount == 0) {
++            if (position <= cycleStart) break; // zero-sized subitems would repeat forever
++            cycleStart = position;
+         }
+-        if (group.isVerticalGroup) {
+-            if (floor(CGRectGetMaxY(contentFrame)) > floor(CGRectGetMaxY(containerFrame))) {
+-                return;
+-            }
++    }
++    const IBPPlacement *placements = placementStorage.bytes;
++    CGFloat used = position - interItemSpacing;
+ 
+-            itemSize.height = (CGRectGetHeight(containerFrame) - interItemFixedSpacing * (group.count - 1)) / group.count;
+-            contentFrame.size = itemSize;
++    // Share the remaining space between the flexible edges and gaps.
++    BOOL gapsAreFlexible = group.interItemSpacing.isFlexibleSpacing;
++    NSUInteger flexibleCount = gapsAreFlexible ? placed - 1 : 0;
++    for (NSUInteger i = 0; i < placed; i++) {
++        flexibleCount += placements[i].spacing.leadingIsFlexible + placements[i].spacing.trailingIsFlexible;
++    }
++    CGFloat share = 0;
++    if (mainDimension.isEstimated) {
++        available = used;
++    } else if (flexibleCount > 0 && available > used) {
++        share = (available - used) / flexibleCount;
++    }
+ 
+-            for (NSInteger i = 0; i < group.count; i++) {
+-                CGRect cellFrame = UIEdgeInsetsInsetRect(contentFrame, UIEdgeInsetsMake(contentInsets.top, contentInsets.leading, contentInsets.bottom, contentInsets.trailing));
+-                if (i > 0) {
+-                    cellFrame.origin.y += item.edgeSpacing.bottom.spacing;
+-                    cellFrame.size.width -= item.edgeSpacing.bottom.spacing;
+-                }
+-                [self.results addObject:[IBPCollectionCompositionalLayoutSolverResult resultWithLayoutItem:item frame:cellFrame]];
+-                contentFrame.origin.y += interItemFixedSpacing + CGRectGetHeight(contentFrame);
+-            }
+-        }
+-    } else {
+-        if (hasInterItemFlexibleSpacing) {
+-            CGSize totalSize = CGSizeZero;
+-            for (IBPNSCollectionLayoutItem *item in group.subitems) {
+-                CGSize effectiveSize = [item.layoutSize effectiveSizeForContainer:container ignoringInsets:YES];
+-                totalSize.width += effectiveSize.width;
+-                totalSize.height += effectiveSize.height;
+-            }
+-            if (group.isHorizontalGroup) {
+-                CGFloat actualSpacing = (CGRectGetWidth(containerFrame) - totalSize.width) / (group.subitems.count - 1);
+-                interItemFlexibleSpacing = actualSpacing;
+-            }
+-            if (group.isVerticalGroup) {
+-                CGFloat actualSpacing = (CGRectGetHeight(containerFrame) - totalSize.height) / (group.subitems.count - 1);
+-                interItemFlexibleSpacing = actualSpacing;
+-            }
++    CGFloat crossAvailable = IBPExtent(contentSize, !horizontal);
++    if (crossDimension.isEstimated) {
++        crossAvailable = 0;
++        for (NSUInteger i = 0; i < placed; i++) {
++            IBPAxisSpacing spacing = IBPEdgeSpacingAlongAxis([subitems objectAtIndex:placements[i].subitem], !horizontal);
++            crossAvailable = MAX(crossAvailable, spacing.leading + IBPExtent(sizes[placements[i].subitem], !horizontal) + spacing.trailing);
+         }
+-        NSMutableArray *groupedItemResults = [[NSMutableArray alloc] init];
+-        [group enumerateItemsWithHandler:^(IBPNSCollectionLayoutItem * _Nonnull item, BOOL * _Nonnull stop) {
+-            IBPNSDirectionalEdgeInsets contentInsets = item.contentInsets;
+-
+-            contentFrame.origin.x += item.edgeSpacing.leading.spacing;
+-            contentFrame.origin.y += item.edgeSpacing.top.spacing;
+-
+-            CGSize itemSize = [item.layoutSize effectiveSizeForContainer:container];
+-            IBPNSCollectionLayoutContainer *itemContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:itemSize contentInsets:item.contentInsets];
+-
+-            if (item.isGroup) {
+-                IBPNSCollectionLayoutGroup *nestedGroup = (IBPNSCollectionLayoutGroup *)item;
+-
+-                CGRect nestedContainerFrame = containerFrame;
+-                nestedContainerFrame.origin = contentFrame.origin;
+-                nestedContainerFrame.size = [nestedGroup.layoutSize effectiveSizeForContainer:container];
+-
+-                if (group.isHorizontalGroup) {
+-                    if (floor(CGRectGetMaxX(nestedContainerFrame)) > floor(CGRectGetMaxX(containerFrame))) {
+-                        *stop = YES;
+-                        return;
+-                    }
+-                }
+-                if (group.isVerticalGroup) {
+-                    if (floor(CGRectGetMaxY(nestedContainerFrame)) > floor(CGRectGetMaxY(containerFrame))) {
+-                        *stop = YES;
+-                        return;
+-                    }
+-                }
+-
+-                self.contentFrame = contentFrame;
+-                [self solveGroup:nestedGroup forContainer:itemContainer containerFrame:nestedContainerFrame traitCollection:traitCollection];
+-
+-                if (group.isHorizontalGroup) {
+-                    if (floor(CGRectGetMaxX(contentFrame)) > floor(CGRectGetMaxX(containerFrame))) {
+-                        *stop = YES;
+-                        return;
+-                    }
+-                    contentFrame.origin.x += itemSize.width + item.edgeSpacing.trailing.spacing + interItemFlexibleSpacing;
+-                }
+-                if (group.isVerticalGroup) {
+-                    if (floor(CGRectGetMaxY(contentFrame)) > floor(CGRectGetMaxY(containerFrame))) {
+-                        *stop = YES;
+-                        return;
+-                    }
+-                    contentFrame.origin.y += itemSize.height + item.edgeSpacing.bottom.spacing + interItemFlexibleSpacing;
+-                }
+-
+-                if (group == self.layoutSection.group) {
+-                    if (self.scrollDirection == UICollectionViewScrollDirectionVertical && group.layoutSize.heightDimension.isEstimated) {
+-                        CGRect layoutFrame = self.layoutFrame;
+-                        layoutFrame.size.height = CGRectGetMaxY(contentFrame);
+-                        self.layoutFrame = layoutFrame;
+-                    }
+-                    if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal && group.layoutSize.widthDimension.isEstimated) {
+-                        CGRect layoutFrame = self.layoutFrame;
+-                        layoutFrame.size.width = CGRectGetMaxY(contentFrame);
+-                        self.layoutFrame = layoutFrame;
+-                    }
+-                }
+-
+-                return;
+-            }
++    }
+ 
+-            contentFrame.size = itemSize;
+-            if (group.isHorizontalGroup) {
+-                if (floor(CGRectGetMaxX(contentFrame)) + item.edgeSpacing.trailing.spacing > floor(CGRectGetMaxX(containerFrame))) {
+-                    *stop = YES;
+-                    return;
+-                }
+-
+-                CGRect cellFrame = UIEdgeInsetsInsetRect(contentFrame, UIEdgeInsetsMake(contentInsets.top, contentInsets.leading, contentInsets.bottom, contentInsets.trailing));
+-                IBPCollectionCompositionalLayoutSolverResult *result = [IBPCollectionCompositionalLayoutSolverResult resultWithLayoutItem:item frame:cellFrame];
+-                [self.results addObject:result];
+-                [groupedItemResults addObject:result];
+-                contentFrame.origin.x += CGRectGetWidth(contentFrame) + interItemFixedSpacing + interItemFlexibleSpacing + item.edgeSpacing.trailing.spacing;
+-            }
+-            if (group.isVerticalGroup) {
+-                if (floor(CGRectGetMaxY(contentFrame) + item.edgeSpacing.bottom.spacing) > floor(CGRectGetMaxY(containerFrame))) {
+-                    *stop = YES;
+-                    return;
+-                }
+-
+-                CGRect cellFrame = UIEdgeInsetsInsetRect(contentFrame, UIEdgeInsetsMake(contentInsets.top, contentInsets.leading, contentInsets.bottom, contentInsets.trailing));
+-                IBPCollectionCompositionalLayoutSolverResult *result = [IBPCollectionCompositionalLayoutSolverResult resultWithLayoutItem:item frame:cellFrame];
+-                [self.results addObject:result];
+-                [groupedItemResults addObject:result];
+-                contentFrame.origin.y += CGRectGetHeight(contentFrame) + interItemFixedSpacing + interItemFlexibleSpacing + item.edgeSpacing.bottom.spacing;
+-            }
+-        }];
++    position = 0;
++    for (NSUInteger i = 0; i < placed; i++) {
++        IBPPlacement placement = placements[i];
++        IBPNSCollectionLayoutItem *item = [subitems objectAtIndex:placement.subitem];
++        CGSize itemSize = sizes[placement.subitem];
++        position += placement.spacing.leading;
++        if (placement.spacing.leadingIsFlexible) position += gapsAreFlexible ? share : floor(share);
+ 
+-        if (groupedItemResults.count > 0) {
+-            CGSize totalSize = CGSizeZero;
+-            NSInteger horizontalFlexibleSpacingCount = 0;
+-            NSInteger verticalFlexibleSpacingCount = 0;
+-            for (IBPCollectionCompositionalLayoutSolverResult *result in groupedItemResults) {
+-                totalSize.width += CGRectGetWidth(result.frame);
+-                totalSize.height += CGRectGetHeight(result.frame);
+-
+-                IBPNSCollectionLayoutItem *item = result.layoutItem;
+-                IBPNSCollectionLayoutEdgeSpacing *edgeSpacing = item.edgeSpacing;
+-                if ([edgeSpacing isSpacingFlexibleForEdge:IBPNSDirectionalRectEdgeLeading]) {
+-                    horizontalFlexibleSpacingCount++;
+-                }
+-                if ([edgeSpacing isSpacingFlexibleForEdge:IBPNSDirectionalRectEdgeTrailing]) {
+-                    horizontalFlexibleSpacingCount++;
+-                }
+-                if ([edgeSpacing isSpacingFlexibleForEdge:IBPNSDirectionalRectEdgeTop]) {
+-                    verticalFlexibleSpacingCount++;
+-                }
+-                if ([edgeSpacing isSpacingFlexibleForEdge:IBPNSDirectionalRectEdgeBottom]) {
+-                    verticalFlexibleSpacingCount++;
+-                }
+-            }
+-            if (group.isHorizontalGroup && horizontalFlexibleSpacingCount > 0) {
+-                CGFloat actualSpacing = floor((CGRectGetWidth(containerFrame) - totalSize.width) / horizontalFlexibleSpacingCount);
+-                CGFloat trailingDelta = 0;
+-                for (IBPCollectionCompositionalLayoutSolverResult *result in groupedItemResults) {
+-                    IBPNSCollectionLayoutItem *item = result.layoutItem;
+-                    IBPNSCollectionLayoutEdgeSpacing *edgeSpacing = item.edgeSpacing;
+-
+-                    CGRect frame = result.frame;
+-                    frame.origin.x += trailingDelta;
+-
+-                    if ([edgeSpacing isSpacingFlexibleForEdge:IBPNSDirectionalRectEdgeLeading]) {
+-                        CGFloat delta = floor(actualSpacing - edgeSpacing.leading.spacing);
+-                        frame.origin.x += delta;
+-                        trailingDelta += delta;
+-                    }
+-                    if ([edgeSpacing isSpacingFlexibleForEdge:IBPNSDirectionalRectEdgeTrailing]) {
+-                        trailingDelta += floor(actualSpacing - edgeSpacing.trailing.spacing);
+-                    }
+-                    result.frame = frame;
+-                }
+-            }
+-            if (group.isVerticalGroup && verticalFlexibleSpacingCount > 0) {
+-                CGFloat actualSpacing = floor((CGRectGetHeight(containerFrame) - totalSize.height) / verticalFlexibleSpacingCount);
+-                CGFloat bottomDelta = 0;
+-                for (IBPCollectionCompositionalLayoutSolverResult *result in groupedItemResults) {
+-                    IBPNSCollectionLayoutItem *item = result.layoutItem;
+-                    IBPNSCollectionLayoutEdgeSpacing *edgeSpacing = item.edgeSpacing;
+-
+-                    CGRect frame = result.frame;
+-                    frame.origin.y += bottomDelta;
+-
+-                    if ([edgeSpacing isSpacingFlexibleForEdge:IBPNSDirectionalRectEdgeTop]) {
+-                        CGFloat delta = floor(actualSpacing - edgeSpacing.top.spacing);
+-                        frame.origin.y += delta;
+-                        bottomDelta += delta;
+-                    }
+-                    if ([edgeSpacing isSpacingFlexibleForEdge:IBPNSDirectionalRectEdgeBottom]) {
+-                        bottomDelta += floor(actualSpacing - edgeSpacing.bottom.spacing);
+-                    }
+-                    result.frame = frame;
+-                }
+-            }
++        CGFloat cross = IBPCrossOffset(IBPEdgeSpacingAlongAxis(item, !horizontal), IBPExtent(itemSize, !horizontal), crossAvailable);
++        CGRect frame = {CGPointMake(origin.x + (horizontal ? position : cross), origin.y + (horizontal ? cross : position)), itemSize};
++        if (item.isGroup) {
++            for (IBPCollectionCompositionalLayoutSolverResult *nested in [nestedResults objectAtIndex:placement.subitem]) {
++                IBPCollectionCompositionalLayoutSolverResult *result =
++                    [IBPCollectionCompositionalLayoutSolverResult resultWithLayoutItem:nested.layoutItem
++                                                                                 frame:CGRectOffset(nested.frame, CGRectGetMinX(frame), CGRectGetMinY(frame))];
++                result.zIndex = nested.zIndex;
++                [results addObject:result];
++            }
++        } else {
++            IBPNSDirectionalEdgeInsets insets = IBPApplicableInsets(item);
++            CGRect cellFrame = CGRectMake(CGRectGetMinX(frame) + insets.leading, CGRectGetMinY(frame) + insets.top,
++                                          MAX(0, itemSize.width - insets.leading - insets.trailing),
++                                          MAX(0, itemSize.height - insets.top - insets.bottom));
++            [results addObject:[IBPCollectionCompositionalLayoutSolverResult resultWithLayoutItem:item frame:cellFrame]];
+         }
+ 
+-        if (hasInterItemFlexibleSpacing && groupedItemResults.count > 1) {
+-            CGSize totalSize = CGSizeZero;
+-            for (IBPCollectionCompositionalLayoutSolverResult *result in groupedItemResults) {
+-                totalSize.width += CGRectGetWidth(result.frame);
+-                totalSize.height += CGRectGetHeight(result.frame);
+-            }
+-            if (group.isHorizontalGroup) {
+-                CGFloat actualSpacing = (CGRectGetWidth(containerFrame) - totalSize.width) / (groupedItemResults.count - 1);
+-                CGFloat delta = floor(actualSpacing - interItemFlexibleSpacing);
+-                for (NSInteger i = 1; i < groupedItemResults.count; i++) {
+-                    IBPCollectionCompositionalLayoutSolverResult *result = groupedItemResults[i];
+-                    CGRect frame = result.frame;
+-                    frame.origin.x += delta * i;
+-                    result.frame = frame;
+-                }
+-            }
+-            if (group.isVerticalGroup) {
+-                CGFloat actualSpacing = (CGRectGetHeight(containerFrame) - totalSize.height) / (groupedItemResults.count - 1);
+-                CGFloat delta = floor(actualSpacing - interItemFlexibleSpacing);
+-                for (NSInteger i = 1; i < groupedItemResults.count; i++) {
+-                    IBPCollectionCompositionalLayoutSolverResult *result = groupedItemResults[i];
+-                    CGRect frame = result.frame;
+-                    frame.origin.y += delta * i;
+-                    result.frame = frame;
+-                }
+-            }
+-        }
++        position += placement.extent + placement.spacing.trailing + interItemSpacing;
++        if (placement.spacing.trailingIsFlexible) position += gapsAreFlexible ? share : floor(share);
++        if (gapsAreFlexible) position += share;
+     }
+-}
+ 
+-- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
+-    NSArray<IBPCollectionCompositionalLayoutSolverResult *> *results = self.results;
+-    NSInteger count = results.count;
+-
+-    CGFloat interGroupSpacing = self.layoutSection.interGroupSpacing;
+-    CGPoint offset = CGPointZero;
+-
+-    BOOL scrollsOrthogonally = self.layoutSection.scrollsOrthogonally;
+-    UICollectionViewScrollDirection scrollDirection = self.scrollDirection;
+-    if (scrollsOrthogonally) {
+-        scrollDirection = scrollDirection == UICollectionViewScrollDirectionVertical ? UICollectionViewScrollDirectionHorizontal : UICollectionViewScrollDirectionVertical;
++    if (mainDimension.isEstimated) {
++        if (horizontal) size->width = available; else size->height = available;
+     }
+-    if (scrollDirection == UICollectionViewScrollDirectionVertical) {
+-        offset.y += CGRectGetHeight(self.layoutFrame) * (indexPath.item / count) + interGroupSpacing * (indexPath.item / count);
++    if (crossDimension.isEstimated) {
++        if (horizontal) size->height = crossAvailable; else size->width = crossAvailable;
+     }
+-    if (scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-        offset.x += CGRectGetWidth(self.layoutFrame) * (indexPath.item / count) + interGroupSpacing * (indexPath.item / count);
+-    }
+-
+-    UICollectionViewLayoutAttributes *layoutAttributes = [UICollectionViewLayoutAttributes layoutAttributesForCellWithIndexPath:indexPath];
+-    IBPCollectionCompositionalLayoutSolverResult *result = [results objectAtIndex:indexPath.item % count];
+-
+-    CGRect frame = result.frame;
+-    frame.origin.x += offset.x;
+-    frame.origin.y += offset.y;
+-    layoutAttributes.frame = frame;
+-
+-    return layoutAttributes;
+-}
+-
+-- (IBPNSCollectionLayoutItem *)layoutItemAtIndexPath:(NSIndexPath *)indexPath {
+-    NSArray<IBPCollectionCompositionalLayoutSolverResult *> *results = self.results;
+-    IBPCollectionCompositionalLayoutSolverResult *result = [results objectAtIndex:indexPath.item % results.count];
+-    return result.layoutItem;
++    return results;
+ }
+ 
+ @end
+--- a/IBPCollectionCompositionalLayoutSolverResult.h
++++ b/IBPCollectionCompositionalLayoutSolverResult.h
+@@ -8,6 +8,7 @@
+ 
+ @property (nonatomic, nullable) IBPNSCollectionLayoutItem *layoutItem;
+ @property (nonatomic) CGRect frame;
++@property (nonatomic) NSInteger zIndex; // from a custom group's item; 0 otherwise
+ 
+ + (instancetype)resultWithLayoutItem:(nullable IBPNSCollectionLayoutItem *)layoutItem frame:(CGRect)frame;
+ 
+--- a/IBPCollectionViewOrthogonalScrollerSectionController.h
++++ b/IBPCollectionViewOrthogonalScrollerSectionController.h
+@@ -12,6 +12,7 @@
+                       collectionView:(UICollectionView *)collectionView
+                           scrollView:(UICollectionView *)scrollView;
+ 
++- (void)bringToFront;
+ - (void)removeFromSuperview;
+ 
+ @end
+--- a/IBPCollectionViewOrthogonalScrollerSectionController.m
++++ b/IBPCollectionViewOrthogonalScrollerSectionController.m
+@@ -1,6 +1,10 @@
+ #import "IBPCollectionViewOrthogonalScrollerSectionController.h"
++#import <objc/runtime.h>
+ 
+-@implementation IBPCollectionViewOrthogonalScrollerSectionController
++@implementation IBPCollectionViewOrthogonalScrollerSectionController {
++    // Classes and nibs already passed on to the embedded view: registry name -> key -> entry.
++    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, id> *> *registered;
++}
+ 
+ - (instancetype)initWithSectionIndex:(NSInteger)sectionIndex
+                       collectionView:(UICollectionView *)collectionView
+@@ -10,17 +14,20 @@
+         self.sectionIndex = sectionIndex;
+         self.collectionView = collectionView;
+         self.scrollView = scrollView;
++        registered = [[NSMutableDictionary alloc] init];
+ 
+         scrollView.dataSource = self;
+         if (@available(iOS 10, *)) {
+             scrollView.prefetchingEnabled = collectionView.prefetchingEnabled;
+             scrollView.prefetchDataSource = collectionView.prefetchDataSource;
+         }
+-        scrollView.delegate = collectionView.delegate;
++        scrollView.delegate = (id<UICollectionViewDelegate>)self;
+     }
+     return self;
+ }
+ 
++#pragma mark - UICollectionViewDataSource
++
+ - (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView {
+     return self.sectionIndex + 1;
+ }
+@@ -33,49 +40,85 @@
+ }
+ 
+ - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+-    NSDictionary *cellClassDict = @{};
+-    @try {
+-        cellClassDict = [[self.collectionView valueForKey:@"cellClassDict"] copy];
+-    } @catch (NSException *exception) {}
+-    for (NSString *reuseIdentifier in cellClassDict) {
+-        Class cellClass = cellClassDict[reuseIdentifier];
+-        [collectionView registerClass:cellClass forCellWithReuseIdentifier:reuseIdentifier];
+-    }
+-    NSDictionary *cellNibDict = @{};
+-    @try {
+-        cellNibDict = [[self.collectionView valueForKey:@"cellNibDict"] copy];
+-    } @catch (NSException *exception) {}
+-    for (NSString *reuseIdentifier in cellNibDict) {
+-        UINib *cellNib = cellNibDict[reuseIdentifier];
+-        [collectionView registerNib:cellNib forCellWithReuseIdentifier:reuseIdentifier];
+-    }
+-
++    [self copyRegistrationsNamed:@"cellClassDict" keyPrefix:@"" usingBlock:^(NSString *identifier, id cellClass) {
++        [collectionView registerClass:cellClass forCellWithReuseIdentifier:identifier];
++    }];
++    [self copyRegistrationsNamed:@"cellNibDict" keyPrefix:@"" usingBlock:^(NSString *identifier, id nib) {
++        [collectionView registerNib:nib forCellWithReuseIdentifier:identifier];
++    }];
+     return [self.collectionView.dataSource collectionView:collectionView cellForItemAtIndexPath:indexPath];
+ }
+ 
+ - (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView viewForSupplementaryElementOfKind:(NSString *)kind atIndexPath:(NSIndexPath *)indexPath {
+-    NSDictionary *classDict = @{};
++    // The collection view stores these under "kind/identifier".
++    NSString *prefix = [kind stringByAppendingString:@"/"];
++    [self copyRegistrationsNamed:@"supplementaryViewClassDict" keyPrefix:prefix usingBlock:^(NSString *identifier, id viewClass) {
++        [collectionView registerClass:viewClass forSupplementaryViewOfKind:kind withReuseIdentifier:identifier];
++    }];
++    [self copyRegistrationsNamed:@"supplementaryViewNibDict" keyPrefix:prefix usingBlock:^(NSString *identifier, id nib) {
++        [collectionView registerNib:nib forSupplementaryViewOfKind:kind withReuseIdentifier:identifier];
++    }];
++    id<UICollectionViewDataSource> dataSource = self.collectionView.dataSource;
++    if (![dataSource respondsToSelector:_cmd]) return nil;
++    return [dataSource collectionView:collectionView viewForSupplementaryElementOfKind:kind atIndexPath:indexPath];
++}
++
++/// Passes on what the collection view has registered since the last call. This runs for
++/// every cell, and registering a nib instantiates it, so known entries are skipped.
++- (void)copyRegistrationsNamed:(NSString *)name
++                     keyPrefix:(NSString *)prefix
++                    usingBlock:(void (^)(NSString *identifier, id classOrNib))registerEntry {
++    NSDictionary *entries = nil;
+     @try {
+-        classDict = [[self.collectionView valueForKey:@"supplementaryViewClassDict"] copy];
++        entries = [self.collectionView valueForKey:name];
+     } @catch (NSException *exception) {}
+-    for (NSString *reuseIdentifier in classDict) {
+-        Class viewClass = classDict[reuseIdentifier];
+-        [collectionView registerClass:viewClass forSupplementaryViewOfKind:kind withReuseIdentifier:reuseIdentifier];
++    NSMutableDictionary<NSString *, id> *known = [registered objectForKey:name];
++    if (!known) {
++        known = [[NSMutableDictionary alloc] init];
++        [registered setObject:known forKey:name];
+     }
+-    NSDictionary *nibDict = @{};
+-    @try {
+-        nibDict = [[self.collectionView valueForKey:@"supplementaryViewNibDict"] copy];
+-    } @catch (NSException *exception) {}
+-    for (NSString *reuseIdentifier in nibDict) {
+-        UINib *nib = nibDict[reuseIdentifier];
+-        [collectionView registerNib:nib forSupplementaryViewOfKind:kind withReuseIdentifier:reuseIdentifier];
++    for (NSString *key in entries) {
++        id entry = [entries objectForKey:key];
++        if ([known objectForKey:key] == entry || (prefix.length > 0 && ![key hasPrefix:prefix])) continue;
++        registerEntry([key substringFromIndex:prefix.length], entry);
++        [known setObject:entry forKey:key];
+     }
++}
++
++#pragma mark - UICollectionViewDelegate
++
++// The app's delegate hears about the embedded cells but not about the embedded
++// scrolling: UIKit reports that through visibleItemsInvalidationHandler only.
++- (BOOL)respondsToSelector:(SEL)selector {
++    if ([super respondsToSelector:selector]) return YES;
++    if (protocol_getMethodDescription(@protocol(UIScrollViewDelegate), selector, NO, YES).name) return NO;
++    return [self.collectionView.delegate respondsToSelector:selector];
++}
++
++- (id)forwardingTargetForSelector:(SEL)selector {
++    return self.collectionView.delegate;
++}
++
++// The embedded view remembers which methods the delegate had. If the app's delegate is
++// gone by the time one is sent, drop the message as a nil delegate would.
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
++    struct objc_method_description method = protocol_getMethodDescription(@protocol(UICollectionViewDelegate), selector, NO, YES);
++    return method.types ? [NSMethodSignature signatureWithObjCTypes:method.types] : [super methodSignatureForSelector:selector];
++}
++
++- (void)forwardInvocation:(NSInvocation *)invocation {
++}
++
++#pragma mark -
+ 
+-    return [self.collectionView.dataSource collectionView:collectionView viewForSupplementaryElementOfKind:kind atIndexPath:indexPath];
++- (void)bringToFront {
++    if (self.scrollView.superview) [self.scrollView.superview bringSubviewToFront:self.scrollView];
+ }
+ 
+ - (void)removeFromSuperview {
+     [self.scrollView removeFromSuperview];
++    self.scrollView.delegate = nil;
++    self.scrollView.dataSource = nil;
+ }
+ 
+ @end
+--- a/IBPNSCollectionLayoutAnchor.m
++++ b/IBPNSCollectionLayoutAnchor.m
+@@ -79,24 +79,25 @@
+     CGFloat offsetX = isUnitOffset ? itemSize.width * offset.x : offset.x;
+     CGFloat offsetY = isUnitOffset ? itemSize.height * offset.y : offset.y;
+ 
+-    itemFrame.origin.x = CGRectGetMinX(containerRect) + (containerWidth * anchorX - itemSize.width * anchorX) + offsetX;
+-    itemFrame.origin.y = CGRectGetMinY(containerRect) + (containerHeight * anchorY - itemSize.height * anchorY) + offsetY;
++    // The item anchor names the point of the item placed on the container anchor;
++    // without one the item uses the same point as the container.
++    CGPoint itemAnchorPoint = itemLayoutAnchor ? itemLayoutAnchor.anchorPoint : anchorPoint;
++
++    itemFrame.origin.x = CGRectGetMinX(containerRect) + (containerWidth * anchorX - itemSize.width * itemAnchorPoint.x) + offsetX;
++    itemFrame.origin.y = CGRectGetMinY(containerRect) + (containerHeight * anchorY - itemSize.height * itemAnchorPoint.y) + offsetY;
+ 
+     return itemFrame;
+ }
+ 
+ - (nonnull id)copyWithZone:(nullable NSZone *)zone {
+-    if (self.isAbsoluteOffset) {
+-        return [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:self.edges absoluteOffset:self.offset];
+-    }
+-    if (self.isFractionalOffset) {
+-        return [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:self.edges fractionalOffset:self.offset];
+-    }
+-    return [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:self.edges];
++    return [[IBPNSCollectionLayoutAnchor alloc] initWithEdges:self.edges
++                                                       offset:self.offset
++                                                  anchorPoint:self.anchorPoint
++                                           offsetIsUnitOffset:self.offsetIsUnitOffset];
+ }
+ 
+ - (NSString *)description {
+-    return [NSString stringWithFormat:@"<NSCollectionLayoutAnchor %p: edges=%lu; offset=%@; anchorPoint=%@>", self, (unsigned long)self.edges, NSStringFromCGPoint(self.offset), NSStringFromCGPoint(self.offset)];
++    return [NSString stringWithFormat:@"<NSCollectionLayoutAnchor %p: edges=%lu; offset=%@; anchorPoint=%@>", self, (unsigned long)self.edges, NSStringFromCGPoint(self.offset), NSStringFromCGPoint(self.anchorPoint)];
+ }
+ 
+ @end
+--- a/IBPNSCollectionLayoutBoundarySupplementaryItem.m
++++ b/IBPNSCollectionLayoutBoundarySupplementaryItem.m
+@@ -83,4 +83,20 @@
+     return self;
+ }
+ 
++- (nonnull id)copyWithZone:(nullable NSZone *)zone {
++    IBPNSCollectionLayoutBoundarySupplementaryItem *item =
++        [[IBPNSCollectionLayoutBoundarySupplementaryItem alloc] initWithSize:self.layoutSize
++                                                               contentInsets:self.contentInsets
++                                                                 elementKind:self.elementKind
++                                                             containerAnchor:self.containerAnchor
++                                                                  itemAnchor:self.itemAnchor
++                                                                      zIndex:self.zIndex
++                                                                   alignment:self.alignment
++                                                                      offset:self.offset
++                                                             extendsBoundary:self.extendsBoundary
++                                                          pinToVisibleBounds:self.pinToVisibleBounds];
++    item.edgeSpacing = self.edgeSpacing;
++    return item;
++}
++
+ @end
+--- a/IBPNSCollectionLayoutEnvironment.h
++++ b/IBPNSCollectionLayoutEnvironment.h
+@@ -1,15 +1,12 @@
+ #import <UIKit/UIKit.h>
+ #import "IBPNSCollectionLayoutEnvironment_Protocol.h"
+-#import "UIViewController+DDTraitCollection.h"
+-#import "UIView+DDTraitCollection.h"
+-#import "DDTraitCollection.h"
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
+ @interface IBPNSCollectionLayoutEnvironment : NSObject<IBPNSCollectionLayoutEnvironment>
+ 
+ @property(nonatomic, readwrite) id<IBPNSCollectionLayoutContainer> container;
+-@property(nonatomic, readwrite) DDTraitCollection *traitCollection;
++@property(nonatomic, readwrite) UITraitCollection *traitCollection;
+ 
+ @end
+ 
+--- a/IBPNSCollectionLayoutGroup.m
++++ b/IBPNSCollectionLayoutGroup.m
+@@ -9,7 +9,8 @@
+ 
+ @implementation IBPNSCollectionLayoutGroup
+ 
+-@synthesize supplementaryItems;
++// Storage and accessors are the superclass's; this class only makes the property writable.
++@dynamic supplementaryItems;
+ 
+ + (instancetype)horizontalGroupWithLayoutSize:(IBPNSCollectionLayoutSize *)layoutSize
+                                      subitems:(NSArray<IBPNSCollectionLayoutItem *> *)subitems {
+--- a/IBPNSCollectionLayoutItem.m
++++ b/IBPNSCollectionLayoutItem.m
+@@ -87,8 +87,13 @@
+ }
+ 
+ - (nonnull id)copyWithZone:(nullable NSZone *)zone {
+-    IBPNSCollectionLayoutItem *item = [IBPNSCollectionLayoutItem itemWithLayoutSize:self.layoutSize supplementaryItems:self.supplementaryItems];
+-    return item;
++    return [[IBPNSCollectionLayoutItem alloc] initWithSize:self.layoutSize
++                                             contentInsets:self.contentInsets
++                                               edgeSpacing:self.edgeSpacing
++                                        supplementaryItems:self.supplementaryItems
++                                           decorationItems:self.decorationItems
++                                                      name:self.name
++                                                identifier:self.identifier];
+ }
+ 
+ - (NSString *)description {
+--- a/IBPNSCollectionLayoutSection.m
++++ b/IBPNSCollectionLayoutSection.m
+@@ -14,6 +14,8 @@
+         self.group = group;
+         self.orthogonalScrollingBehavior = IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorNone;
+         self.supplementariesFollowContentInsets = YES;
++        self.boundarySupplementaryItems = @[];
++        self.decorationItems = @[];
+     }
+     return self;
+ }
+@@ -27,6 +29,7 @@
+     section.supplementariesFollowContentInsets = self.supplementariesFollowContentInsets;
+     section.visibleItemsInvalidationHandler = self.visibleItemsInvalidationHandler;
+     section.decorationItems = self.decorationItems;
++    section.itemsAreAboveBackground = self.itemsAreAboveBackground;
+     return section;
+ }
+ 
+@@ -35,7 +38,7 @@
+ }
+ 
+ - (BOOL)hasBackgroundDecorationItem {
+-    return self.decorationItems.count > 0;
++    return self.itemsAreAboveBackground || self.decorationItems.count > 0;
+ }
+ 
+ @end
+--- a/IBPNSCollectionLayoutSection_Private.h
++++ b/IBPNSCollectionLayoutSection_Private.h
+@@ -8,6 +8,8 @@
+ @property (nonatomic, copy) IBPNSCollectionLayoutGroup *group;
+ @property (nonatomic, readonly) BOOL scrollsOrthogonally;
+ @property (nonatomic, readonly) BOOL hasBackgroundDecorationItem;
++/// Set on the section of an embedded scroll view, whose background the outer layout shows.
++@property (nonatomic) BOOL itemsAreAboveBackground;
+ 
+ @end
+ 
+--- a/IBPNSCollectionLayoutSupplementaryItem.m
++++ b/IBPNSCollectionLayoutSupplementaryItem.m
+@@ -43,4 +43,15 @@
+     return self;
+ }
+ 
++- (nonnull id)copyWithZone:(nullable NSZone *)zone {
++    IBPNSCollectionLayoutSupplementaryItem *item = [[IBPNSCollectionLayoutSupplementaryItem alloc] initWithSize:self.layoutSize
++                                                                                                  contentInsets:self.contentInsets
++                                                                                                    elementKind:self.elementKind
++                                                                                                containerAnchor:self.containerAnchor
++                                                                                                     itemAnchor:self.itemAnchor
++                                                                                                         zIndex:self.zIndex];
++    item.edgeSpacing = self.edgeSpacing;
++    return item;
++}
++
+ @end
+--- a/IBPUICollectionViewCompositionalLayout.m
++++ b/IBPUICollectionViewCompositionalLayout.m
+@@ -2,44 +2,102 @@
+ #import "IBPCollectionCompositionalLayoutSolver.h"
+ #import "IBPCollectionViewOrthogonalScrollerEmbeddedScrollView.h"
+ #import "IBPCollectionViewOrthogonalScrollerSectionController.h"
++#import "IBPCompositionalSectionRecord.h"
++#import "IBPCompositionalVisibleItem.h"
+ #import "IBPNSCollectionLayoutAnchor_Private.h"
+ #import "IBPNSCollectionLayoutBoundarySupplementaryItem.h"
+ #import "IBPNSCollectionLayoutContainer.h"
+ #import "IBPNSCollectionLayoutDecorationItem.h"
+ #import "IBPNSCollectionLayoutDimension.h"
+-#import "IBPNSCollectionLayoutEdgeSpacing_Private.h"
+ #import "IBPNSCollectionLayoutEnvironment.h"
+ #import "IBPNSCollectionLayoutGroup_Private.h"
+ #import "IBPNSCollectionLayoutItem_Private.h"
+ #import "IBPNSCollectionLayoutSection_Private.h"
+ #import "IBPNSCollectionLayoutSize_Private.h"
+-#import "IBPNSCollectionLayoutSpacing.h"
+-#import "IBPNSCollectionLayoutSupplementaryItem_Private.h"
++#import "IBPNSRectAlignment.h"
+ #import "IBPUICollectionViewCompositionalLayoutConfiguration_Private.h"
+ 
+-@interface IBPUICollectionViewCompositionalLayout()<UICollectionViewDelegate> {
+-    NSMutableDictionary<NSIndexPath *, UICollectionViewLayoutAttributes *> *cachedItemAttributes;
+-    NSMutableDictionary<NSString *, UICollectionViewLayoutAttributes *> *cachedSupplementaryAttributes;
+-    NSMutableDictionary<NSString *, UICollectionViewLayoutAttributes *> *cachedDecorationAttributes;
+-    NSMutableArray<IBPNSCollectionLayoutSupplementaryItem *> *globalSupplementaryItems;
+-    NSMutableArray<UICollectionViewLayoutAttributes *> *layoutAttributesForPinnedSupplementaryItems;
++/// PSTCollectionView internals this layout relies on; both archives are always
++/// linked together. Every call is still guarded with respondsToSelector:.
++@interface NSObject (IBPCollectionViewInternals)
++- (id)collectionViewData;
++- (BOOL)layoutIsPrepared;
++- (void)invalidateLayoutAttributes;
++- (void)reuseCell:(UICollectionViewCell *)cell;
++- (void)reuseSupplementaryView:(UICollectionReusableView *)view;
++- (void)pstSetLayoutAttributes:(UICollectionViewLayoutAttributes *)attributes;
++- (void)pstSetHiddenForReuse:(BOOL)hidden;
++@end
++
++@interface UICollectionViewLayout (IBPCollectionViewInternals)
++- (void)setCollectionView:(UICollectionView *)collectionView;
++@end
++
++static CGRect IBPRectByMoving(CGRect rect, CGFloat distance, BOOL vertical) {
++    return vertical ? CGRectOffset(rect, 0, distance) : CGRectOffset(rect, distance, 0);
++}
++
++static CGRect IBPRectMake(CGFloat main, CGFloat cross, CGFloat mainExtent, CGFloat crossExtent, BOOL vertical) {
++    return vertical ? CGRectMake(cross, main, crossExtent, mainExtent) : CGRectMake(main, cross, mainExtent, crossExtent);
++}
+ 
+-    CGRect contentFrame;
+-    NSMutableDictionary<NSNumber *, IBPCollectionViewOrthogonalScrollerSectionController *> *orthogonalScrollerSectionControllers;
++static BOOL IBPIsEstimated(IBPNSCollectionLayoutSize *size) {
++    return size.widthDimension.isEstimated || size.heightDimension.isEstimated;
++}
++
++static BOOL IBPOverrides(id object, SEL selector, Class base) {
++    return [object respondsToSelector:selector] && [object methodForSelector:selector] != [base instanceMethodForSelector:selector];
++}
++
++/// Which end of the scroll axis a boundary item belongs to: -1 start, 1 end, 0 neither.
++static NSInteger IBPBoundarySide(IBPNSRectAlignment alignment, BOOL vertical) {
++    switch (alignment) {
++        case IBPNSRectAlignmentTopLeading: return -1;
++        case IBPNSRectAlignmentBottomTrailing: return 1;
++        case IBPNSRectAlignmentTop: return vertical ? -1 : 0;
++        case IBPNSRectAlignmentBottom: return vertical ? 1 : 0;
++        case IBPNSRectAlignmentLeading: return vertical ? 0 : -1;
++        case IBPNSRectAlignmentTrailing: return vertical ? 0 : 1;
++        case IBPNSRectAlignmentTopTrailing: return vertical ? -1 : 1;
++        case IBPNSRectAlignmentBottomLeading: return vertical ? 1 : -1;
++        case IBPNSRectAlignmentNone: return 0;
++    }
++    return 0;
++}
++
++static IBPNSDirectionalRectEdge IBPEdgesForAlignment(IBPNSRectAlignment alignment) {
++    switch (alignment) {
++        case IBPNSRectAlignmentTop: return IBPNSDirectionalRectEdgeTop;
++        case IBPNSRectAlignmentTopLeading: return IBPNSDirectionalRectEdgeTop | IBPNSDirectionalRectEdgeLeading;
++        case IBPNSRectAlignmentLeading: return IBPNSDirectionalRectEdgeLeading;
++        case IBPNSRectAlignmentBottomLeading: return IBPNSDirectionalRectEdgeBottom | IBPNSDirectionalRectEdgeLeading;
++        case IBPNSRectAlignmentBottom: return IBPNSDirectionalRectEdgeBottom;
++        case IBPNSRectAlignmentBottomTrailing: return IBPNSDirectionalRectEdgeBottom | IBPNSDirectionalRectEdgeTrailing;
++        case IBPNSRectAlignmentTrailing: return IBPNSDirectionalRectEdgeTrailing;
++        case IBPNSRectAlignmentTopTrailing: return IBPNSDirectionalRectEdgeTop | IBPNSDirectionalRectEdgeTrailing;
++        case IBPNSRectAlignmentNone: return IBPNSDirectionalRectEdgeNone;
++    }
++    return IBPNSDirectionalRectEdgeNone;
++}
+ 
+-    NSMutableArray<IBPCollectionCompositionalLayoutSolver *> *solvers;
++@interface IBPUICollectionViewCompositionalLayout() {
++    NSMutableArray<IBPCompositionalSectionRecord *> *records;
++    IBPCompositionalSectionRecord *globalRecord; // configuration.boundarySupplementaryItems
++    IBPNSCollectionLayoutContainer *collectionContainer;
++    IBPNSCollectionLayoutEnvironment *layoutEnvironment;
++    CGFloat contentExtent;
++    BOOL measuredItems; // in the current -resolveEstimatedElementsInRect:
+ }
+ 
+ @property (nonatomic, copy) IBPNSCollectionLayoutSection *layoutSection;
+-@property (nonatomic) IBPUICollectionViewCompositionalLayoutSectionProvider layoutSectionProvider;
++@property (nonatomic, copy) IBPUICollectionViewCompositionalLayoutSectionProvider layoutSectionProvider;
+ 
++// Set on the layout of an orthogonal section's embedded scroll view only.
+ @property (nonatomic, weak) IBPUICollectionViewCompositionalLayout *parent;
+-@property (nonatomic, copy) IBPNSCollectionLayoutSection *containerSection;
++@property (nonatomic) IBPUICollectionLayoutSectionOrthogonalScrollingBehavior embeddedScrollingBehavior;
++@property (nonatomic) IBPNSDirectionalEdgeInsets embeddedContentInsets;
+ 
+ @property (nonatomic, readonly) UICollectionViewScrollDirection scrollDirection;
+-@property (nonatomic) BOOL hasPinnedSupplementaryItems;
+-
+-@property (nonatomic, weak) id<UICollectionViewDelegate> collectionViewDelegate;
+ 
+ @end
+ 
+@@ -74,19 +132,13 @@
+         self.layoutSectionProvider = sectionProvider;
+         self.configuration = configuration;
+ 
+-        cachedItemAttributes = [[NSMutableDictionary alloc] init];
+-        cachedSupplementaryAttributes = [[NSMutableDictionary alloc] init];
+-        cachedDecorationAttributes = [[NSMutableDictionary alloc] init];
+-        globalSupplementaryItems = [[NSMutableArray alloc] init];
+-        layoutAttributesForPinnedSupplementaryItems = [[NSMutableArray alloc] init];
+-        orthogonalScrollerSectionControllers = [[NSMutableDictionary alloc] init];
+-        solvers = [[NSMutableArray alloc] init];
++        records = [[NSMutableArray alloc] init];
+     }
+     return self;
+ }
+ 
+ - (void)setConfiguration:(IBPUICollectionViewCompositionalLayoutConfiguration *)configuration {
+-    _configuration = configuration;
++    _configuration = [configuration copy];
+     [self invalidateLayout];
+ }
+ 
+@@ -94,762 +146,763 @@
+     return self.configuration.scrollDirection;
+ }
+ 
+-- (void)resetState {
+-    [cachedItemAttributes removeAllObjects];
+-    [cachedSupplementaryAttributes removeAllObjects];
+-    [cachedDecorationAttributes removeAllObjects];
+-    [globalSupplementaryItems removeAllObjects];
+-    [layoutAttributesForPinnedSupplementaryItems removeAllObjects];
+-    self.hasPinnedSupplementaryItems = NO;
++- (BOOL)isVertical {
++    return self.scrollDirection == UICollectionViewScrollDirectionVertical;
++}
+ 
+-    [[orthogonalScrollerSectionControllers allValues] makeObjectsPerformSelector:@selector(removeFromSuperview)];
+-    [orthogonalScrollerSectionControllers removeAllObjects];
++/// The embedded scroll views are subviews of the collection view, so they have to
++/// leave with the layout that created them.
++- (void)setCollectionView:(UICollectionView *)collectionView {
++    if (collectionView != self.collectionView) {
++        [self removeOrthogonalScrollers];
++    }
++    [super setCollectionView:collectionView];
++}
+ 
+-    [solvers removeAllObjects];
++- (void)removeOrthogonalScrollers {
++    for (IBPCompositionalSectionRecord *record in records) {
++        [record.scroller removeFromSuperview];
++        record.scroller = nil;
++    }
+ }
+ 
++#pragma mark - Preparing
++
+ - (void)prepareLayout {
+     [super prepareLayout];
+ 
+     UICollectionView *collectionView = self.collectionView;
+-    if (!collectionView) {
+-        return;
+-    }
+-    CGRect collectionViewBounds = collectionView.bounds;
+-    if (CGRectIsEmpty(collectionViewBounds)) {
++    if (!collectionView || CGRectIsEmpty(collectionView.bounds)) {
+         return;
+     }
+ 
+-    if (collectionView.collectionViewLayout == self && !self.collectionViewDelegate && collectionView.delegate != self) {
+-        self.collectionViewDelegate = collectionView.delegate;
+-        collectionView.delegate = self;
++    // Every scroller is rebuilt below; keep the user's position in each section.
++    NSMutableDictionary<NSNumber *, NSValue *> *scrollerOffsets = [[NSMutableDictionary alloc] init];
++    for (IBPCompositionalSectionRecord *record in records) {
++        if (record.scroller) {
++            [scrollerOffsets setObject:[NSValue valueWithCGPoint:record.scroller.scrollView.contentOffset] forKey:@(record.sectionIndex)];
++        }
+     }
++    [self removeOrthogonalScrollers];
++    [records removeAllObjects];
+ 
+-    [self resetState];
++    [self prepareEnvironment];
++    [self prepareRecords];
++    [self layoutSectionsFromIndex:0];
+ 
+-    UIEdgeInsets collectionContentInset = UIEdgeInsetsZero;
+-    if (@available(iOS 11.0, *)) {
+-        if ([collectionView respondsToSelector:@selector(safeAreaInsets)] && collectionView.contentInsetAdjustmentBehavior != UIScrollViewContentInsetAdjustmentNever) {
+-            collectionContentInset = collectionView.safeAreaInsets;
++    for (IBPCompositionalSectionRecord *record in records) {
++        if (record.scrollsOrthogonally && record.itemCount > 0) {
++            [self installScrollerForRecord:record restoringOffset:[scrollerOffsets objectForKey:@(record.sectionIndex)]];
+         }
+     }
++}
+ 
+-    IBPNSCollectionLayoutContainer *collectionContainer;
+-    if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-        IBPNSDirectionalEdgeInsets insets = IBPNSDirectionalEdgeInsetsMake(0, collectionContentInset.left, 0, collectionContentInset.right);
+-        collectionContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:collectionViewBounds.size contentInsets:insets];
+-    }
+-    if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-        IBPNSDirectionalEdgeInsets insets = IBPNSDirectionalEdgeInsetsMake(collectionContentInset.top, 0, collectionContentInset.bottom, 0);
+-        collectionContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:collectionViewBounds.size contentInsets:insets];
++- (void)prepareEnvironment {
++    UICollectionView *collectionView = self.collectionView;
++    UIEdgeInsets safeAreaInsets = UIEdgeInsetsZero;
++    if (@available(iOS 11.0, *)) {
++        if ([collectionView respondsToSelector:@selector(safeAreaInsets)] && collectionView.contentInsetAdjustmentBehavior != UIScrollViewContentInsetAdjustmentNever) {
++            safeAreaInsets = collectionView.safeAreaInsets;
++        }
+     }
++    IBPNSDirectionalEdgeInsets insets = self.isVertical
++        ? IBPNSDirectionalEdgeInsetsMake(0, safeAreaInsets.left, 0, safeAreaInsets.right)
++        : IBPNSDirectionalEdgeInsetsMake(safeAreaInsets.top, 0, safeAreaInsets.bottom, 0);
++    collectionContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:collectionView.bounds.size contentInsets:insets];
+ 
+-    IBPNSCollectionLayoutEnvironment *environment = [[IBPNSCollectionLayoutEnvironment alloc] init];
+-    environment.container = collectionContainer;
+-    // The legacy toolchain has no UITraitCollection (iOS 8); UIView/UIViewController
+-    // only gain -traitCollection through the omitted DDTraitCollection component.
+-    // Keep the native object on iOS 8+ and leave it nil on iOS 5-7.
+-    if (@available(iOS 8.0, *)) {
+-        environment.traitCollection = (DDTraitCollection *)collectionView.traitCollection;
++    layoutEnvironment = [[IBPNSCollectionLayoutEnvironment alloc] init];
++    layoutEnvironment.container = collectionContainer;
++    // Native from iOS 8; the UIKit backports runtime adds it to UIView before that.
++    if ([collectionView respondsToSelector:@selector(traitCollection)]) {
++        layoutEnvironment.traitCollection = collectionView.traitCollection;
+     }
++}
+ 
++- (void)prepareRecords {
++    UICollectionView *collectionView = self.collectionView;
++    globalRecord = [[IBPCompositionalSectionRecord alloc] initWithSectionIndex:0 section:nil solver:nil itemCount:0 vertical:self.isVertical];
++    globalRecord.boundaryItems = self.configuration.boundarySupplementaryItems;
+ 
+-    contentFrame = CGRectZero;
+-    contentFrame.origin.x = collectionContainer.effectiveContentInsets.leading;
+-    contentFrame.origin.y = collectionContainer.effectiveContentInsets.top;
+-
+-    for (NSInteger sectionIndex = 0; sectionIndex < collectionView.numberOfSections; sectionIndex++) {
+-        IBPNSCollectionLayoutSection *layoutSection = self.layoutSectionProvider ? self.layoutSectionProvider(sectionIndex, environment) : self.layoutSection;
+-
+-        CGPoint sectionOrigin = contentFrame.origin;
+-        if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-            sectionOrigin.y = CGRectGetMaxY(contentFrame);
+-        }
+-        if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-            sectionOrigin.x = CGRectGetMaxX(contentFrame);
+-        }
+-
+-        IBPCollectionCompositionalLayoutSolver *solver = [IBPCollectionCompositionalLayoutSolver solverWithLayoutSection:layoutSection scrollDirection:self.scrollDirection];
+-        [solvers addObject:solver];
+-        [solver solveForContainer:collectionContainer traitCollection:environment.traitCollection];
+-
+-        NSInteger numberOfItems = [collectionView numberOfItemsInSection:sectionIndex];
+-        for (NSInteger itemIndex = 0; itemIndex < numberOfItems; itemIndex++) {
+-            NSIndexPath *indexPath = [NSIndexPath indexPathForItem:itemIndex inSection:sectionIndex];
+-            UICollectionViewLayoutAttributes *cellAttributes = [solver layoutAttributesForItemAtIndexPath:indexPath];
+-
+-            CGRect cellFrame = cellAttributes.frame;
+-            cellFrame.origin.x += sectionOrigin.x;
+-            cellFrame.origin.y += sectionOrigin.y;
+-
+-            if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                cellFrame.origin.x += self.containerSection.contentInsets.leading;
+-            }
+-            if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                cellFrame.origin.y += self.containerSection.contentInsets.top;
+-            }
+-
+-            cellAttributes.frame = cellFrame;
+-            cellAttributes.zIndex = layoutSection.hasBackgroundDecorationItem ? 1 : 0;
+-
+-            if (!layoutSection.scrollsOrthogonally) {
+-                cachedItemAttributes[indexPath] = cellAttributes;
+-            }
+-
+-            IBPNSCollectionLayoutItem *layoutItem = [solver layoutItemAtIndexPath:indexPath];
+-            if (layoutSection.scrollsOrthogonally) {
+-                CGRect frame = CGRectZero;
+-                switch (self.scrollDirection) {
+-                    case UICollectionViewScrollDirectionVertical:
+-                        frame.origin.x = 0;
+-                        frame.origin.y = CGRectGetMinY(cellFrame);
+-                        frame.size.width = collectionContainer.contentSize.width;
+-                        frame.size.height = CGRectGetHeight(cellFrame);
+-                        break;
+-                    case UICollectionViewScrollDirectionHorizontal:
+-                        frame.origin.x = CGRectGetMinX(cellFrame);
+-                        frame.origin.y = 0;
+-                        frame.size.width = CGRectGetWidth(cellFrame);
+-                        frame.size.height = collectionContainer.contentSize.height;
+-                        break;
+-                }
+-
+-                contentFrame = CGRectUnion(contentFrame, frame);
+-                break;
+-            } else {
+-                CGRect frame = cellFrame;
+-                if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                    frame.size.height += layoutItem.contentInsets.bottom;
+-                }
+-                if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                    frame.size.width += layoutItem.contentInsets.trailing;
+-                }
+-                contentFrame = CGRectUnion(contentFrame, frame);
+-            }
+-
+-            NSMutableDictionary<NSString *, UICollectionViewLayoutAttributes *> *supplementaryAttributes = cachedSupplementaryAttributes;
+-            [layoutItem enumerateSupplementaryItemsWithHandler:^(IBPNSCollectionLayoutSupplementaryItem * _Nonnull supplementaryItem, BOOL * _Nonnull stop) {
+-                UICollectionViewLayoutAttributes *attributes = [UICollectionViewLayoutAttributes layoutAttributesForSupplementaryViewOfKind:supplementaryItem.elementKind withIndexPath:indexPath];
+-
+-                IBPNSCollectionLayoutContainer *container = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:cellFrame.size
+-                                                                                                          contentInsets:IBPNSDirectionalEdgeInsetsZero];
+-                CGSize size = [supplementaryItem.layoutSize effectiveSizeForContainer:container];
+-                CGRect frame = [supplementaryItem.containerAnchor itemFrameForContainerRect:cellFrame itemSize:size itemLayoutAnchor:supplementaryItem.itemAnchor];
+-                attributes.frame = frame;
+-                attributes.zIndex = supplementaryItem.zIndex;
+-
+-                supplementaryAttributes[[NSString stringWithFormat:@"%@-%zd-%zd", supplementaryItem.elementKind, indexPath.section, indexPath.item]] = attributes;
+-            }];
+-        }
+-
+-        if (layoutSection.scrollsOrthogonally) {
+-            IBPCollectionViewOrthogonalScrollerSectionController *controller = orthogonalScrollerSectionControllers[@(sectionIndex)];
+-
+-            UICollectionView *scrollView = [self setupOrthogonalScrollViewForSection:layoutSection];
+-            if (@available(iOS 11.0, *)) {
+-                if ([scrollView respondsToSelector:@selector(setContentInsetAdjustmentBehavior:)] && [collectionView respondsToSelector:@selector(contentInsetAdjustmentBehavior)]) {
+-                    scrollView.contentInsetAdjustmentBehavior = collectionView.contentInsetAdjustmentBehavior;
+-                }
+-            }
+-
+-            CGRect scrollViewFrame = CGRectZero;
+-            if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                scrollViewFrame.origin.y = sectionOrigin.y + layoutSection.contentInsets.top;
+-                scrollViewFrame.size.width = collectionContainer.contentSize.width;
+-                scrollViewFrame.size.height = MIN(solver.layoutFrame.size.height, collectionContainer.contentSize.height);
+-            }
+-            if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                scrollViewFrame.origin.x = sectionOrigin.x + layoutSection.contentInsets.leading;
+-                scrollViewFrame.size.width = MIN(solver.layoutFrame.size.width, collectionContainer.contentSize.width);
+-                scrollViewFrame.size.height = collectionContainer.contentSize.height;
+-            }
+-            scrollView.frame = scrollViewFrame;
+-
+-            contentFrame = CGRectUnion(contentFrame, scrollViewFrame);
+-
+-            if (layoutSection.orthogonalScrollingBehavior == IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPagingCentered) {
+-                CGSize groupSize = [layoutSection.group.layoutSize effectiveSizeForContainer:collectionContainer];
+-                if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                    CGFloat inset = (collectionContainer.contentSize.width - groupSize.width) / 2;
+-                    scrollView.contentInset = UIEdgeInsetsMake(0, inset, 0, 0);
+-                }
+-                if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                    CGFloat inset = (collectionContainer.contentSize.height - groupSize.height) / 2;
+-                    scrollView.contentInset = UIEdgeInsetsMake(inset, 0, 0, 0);
+-                }
+-            }
+-
+-            [collectionView addSubview:scrollView];
+-
+-            controller = [[IBPCollectionViewOrthogonalScrollerSectionController alloc] initWithSectionIndex:sectionIndex collectionView:self.collectionView scrollView:scrollView];
+-            orthogonalScrollerSectionControllers[@(sectionIndex)] = controller;
+-        }
+-
+-        CGSize extendedBoundary = CGSizeZero;
+-        for (IBPNSCollectionLayoutBoundarySupplementaryItem *boundaryItem in layoutSection.boundarySupplementaryItems) {
+-            CGRect containerFrame = CGRectZero;
+-            containerFrame.size = collectionContainer.contentSize;
+-
+-            IBPNSDirectionalEdgeInsets boundaryInsets = boundaryItem.contentInsets;
+-            if (layoutSection.supplementariesFollowContentInsets) {
+-                boundaryInsets.top += layoutSection.contentInsets.top;
+-                boundaryInsets.bottom += layoutSection.contentInsets.bottom;
+-                boundaryInsets.leading += layoutSection.contentInsets.leading;
+-                boundaryInsets.trailing += layoutSection.contentInsets.trailing;
+-            }
+-
+-            if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                containerFrame.origin.y = contentFrame.origin.y;
+-                containerFrame.size.height = contentFrame.size.height;
+-
+-                boundaryInsets.top = 0;
+-                boundaryInsets.bottom = 0;
+-            }
+-            if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                containerFrame.origin.x = contentFrame.origin.x;
+-                containerFrame.origin.y = contentFrame.origin.y;
+-                containerFrame.size.width = contentFrame.size.width;
+-
+-                boundaryInsets.leading = 0;
+-                boundaryInsets.trailing = 0;
+-            }
+-
+-            containerFrame = UIEdgeInsetsInsetRect(containerFrame, UIEdgeInsetsMake(boundaryInsets.top, boundaryInsets.leading, boundaryInsets.bottom, boundaryInsets.trailing));
+-
+-            UICollectionViewLayoutAttributes *layoutAttributes = [self prepareLayoutForBoundaryItem:boundaryItem
+-                                                                                     containerFrame:containerFrame
+-                                                                                       sectionIndex:sectionIndex];
+-            if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                if (boundaryItem.alignment == IBPNSRectAlignmentTop ||
+-                    boundaryItem.alignment == IBPNSRectAlignmentTopLeading ||
+-                    boundaryItem.alignment == IBPNSRectAlignmentTopTrailing) {
+-                    CGRect itemFrame = layoutAttributes.frame;
+-                    itemFrame.origin.y += sectionOrigin.y;
+-                    layoutAttributes.frame = itemFrame;
+-
+-                    if (boundaryItem.extendsBoundary && extendedBoundary.height < CGRectGetHeight(itemFrame)) {
+-                        CGFloat extendHeight = CGRectGetHeight(itemFrame) - extendedBoundary.height;
+-                        for (UICollectionViewLayoutAttributes *attributes in cachedItemAttributes.allValues) {
+-                            if (attributes.representedElementCategory == UICollectionElementCategoryCell ||
+-                                attributes.representedElementCategory == UICollectionElementCategoryDecorationView) {
+-                                CGRect frame = attributes.frame;
+-                                if (CGRectGetMinY(frame) >= CGRectGetMinY(itemFrame)) {
+-                                    frame.origin.y += extendHeight;
+-                                    attributes.frame = frame;
+-                                    contentFrame = CGRectUnion(contentFrame, frame);
+-                                }
+-                            }
+-                        }
+-                        for (IBPCollectionViewOrthogonalScrollerSectionController *controller in orthogonalScrollerSectionControllers.allValues) {
+-                            CGRect frame = controller.scrollView.frame;
+-                            if (CGRectGetMinY(frame) >= CGRectGetMinY(itemFrame)) {
+-                                frame.origin.y += extendHeight;
+-                                controller.scrollView.frame = frame;
+-                                contentFrame = CGRectUnion(contentFrame, frame);
+-                            }
+-                        }
+-                        extendedBoundary.height += extendHeight;
+-                    }
+-                }
+-            }
+-            if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                if (boundaryItem.alignment == IBPNSRectAlignmentLeading ||
+-                    boundaryItem.alignment == IBPNSRectAlignmentTopLeading ||
+-                    boundaryItem.alignment == IBPNSRectAlignmentBottomLeading) {
+-                    CGRect frame = layoutAttributes.frame;
+-                    frame.origin.x += sectionOrigin.x;
+-                    layoutAttributes.frame = frame;
+-                }
+-            }
+-            if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                if (boundaryItem.alignment == IBPNSRectAlignmentBottom ||
+-                    boundaryItem.alignment == IBPNSRectAlignmentBottomLeading ||
+-                    boundaryItem.alignment == IBPNSRectAlignmentBottomTrailing) {
+-                    CGRect frame = layoutAttributes.frame;
+-                    if (!boundaryItem.extendsBoundary) {
+-                        frame.origin.y -= CGRectGetHeight(frame);
+-                    }
+-                    frame.origin.y += layoutSection.contentInsets.bottom;
+-                    layoutAttributes.frame = frame;
+-                }
+-            }
+-            if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                if (boundaryItem.alignment == IBPNSRectAlignmentTrailing ||
+-                    boundaryItem.alignment == IBPNSRectAlignmentTopTrailing ||
+-                    boundaryItem.alignment == IBPNSRectAlignmentBottomTrailing) {
+-                    CGRect frame = layoutAttributes.frame;
+-                    frame.origin.x += layoutSection.contentInsets.trailing;
+-                    layoutAttributes.frame = frame;
+-                }
+-            }
++    NSInteger numberOfSections = collectionView.numberOfSections;
++    for (NSInteger sectionIndex = 0; sectionIndex < numberOfSections; sectionIndex++) {
++        IBPNSCollectionLayoutSection *section = nil;
++        if (self.parent) {
++            // An embedded scroll view shows its own section, always the last one.
++            if (sectionIndex == numberOfSections - 1) section = self.layoutSection;
++        } else {
++            section = self.layoutSectionProvider ? self.layoutSectionProvider(sectionIndex, layoutEnvironment) : self.layoutSection;
++        }
++
++        IBPCollectionCompositionalLayoutSolver *solver = nil;
++        if (section) {
++            solver = [IBPCollectionCompositionalLayoutSolver solverWithLayoutSection:section scrollDirection:self.scrollDirection];
++            [solver solveForContainer:collectionContainer traitCollection:layoutEnvironment.traitCollection];
++        }
++        NSInteger itemCount = section ? [collectionView numberOfItemsInSection:sectionIndex] : 0;
++        IBPCompositionalSectionRecord *record = [[IBPCompositionalSectionRecord alloc] initWithSectionIndex:sectionIndex
++                                                                                                   section:section
++                                                                                                    solver:solver
++                                                                                                 itemCount:itemCount
++                                                                                                  vertical:self.isVertical];
++        record.boundaryItems = section.boundarySupplementaryItems;
++        [records addObject:record];
++    }
++}
+ 
+-            contentFrame = CGRectUnion(contentFrame, layoutAttributes.frame);
+-            cachedSupplementaryAttributes[[NSString stringWithFormat:@"%@-%zd-%d", boundaryItem.elementKind, sectionIndex, 0]] = layoutAttributes;
+-            [globalSupplementaryItems addObject:boundaryItem];
+-
+-            if (boundaryItem.pinToVisibleBounds) {
+-                self.hasPinnedSupplementaryItems = YES;
+-                [layoutAttributesForPinnedSupplementaryItems addObject:layoutAttributes];
+-            }
++#pragma mark - Geometry
++
++/// Positions the sections from first on, using measured sizes where there are any.
++- (void)layoutSectionsFromIndex:(NSUInteger)first {
++    CGFloat spacing = self.configuration.interSectionSpacing;
++    CGFloat position = [self boundaryExtentOfRecord:globalRecord side:-1];
++    BOOL hasPrevious = NO;
++    for (NSUInteger i = 0; i < records.count; i++) {
++        IBPCompositionalSectionRecord *record = [records objectAtIndex:i];
++        if (!record.section) {
++            record.start = record.contentStart = record.contentEnd = record.end = position;
++            continue;
+         }
++        if (hasPrevious) position += spacing;
++        if (i >= first) [self layoutRecord:record at:position];
++        position = record.end;
++        hasPrevious = YES;
++    }
++
++    globalRecord.start = 0;
++    globalRecord.contentStart = [self boundaryExtentOfRecord:globalRecord side:-1];
++    globalRecord.contentEnd = position;
++    globalRecord.end = position + [self boundaryExtentOfRecord:globalRecord side:1];
++    [self layoutBoundaryItemsOfRecord:globalRecord contentInsets:IBPNSDirectionalEdgeInsetsZero];
++    contentExtent = globalRecord.end;
++}
++
++- (void)layoutRecord:(IBPCompositionalSectionRecord *)record at:(CGFloat)position {
++    record.displayedBounds = CGRectNull;
++    BOOL vertical = self.isVertical;
++    IBPNSDirectionalEdgeInsets insets = self.parent ? self.embeddedContentInsets : record.solver.contentInsets;
++
++    // Along the scroll axis: header, leading inset, items, trailing inset, footer.
++    record.start = position;
++    record.contentStart = position + [self boundaryExtentOfRecord:record side:-1] + (vertical ? insets.top : insets.leading);
++    if (record.scrollsOrthogonally) {
++        record.contentEnd = record.contentStart + (record.itemCount > 0 ? [self scrollerExtentForRecord:record] : 0);
++        record.scroller.scrollView.frame = [self scrollerFrameForRecord:record];
++    } else {
++        record.contentEnd = [record layoutGroups];
++    }
++    record.end = record.contentEnd + (vertical ? insets.bottom : insets.trailing) + [self boundaryExtentOfRecord:record side:1];
++
++    [self layoutBoundaryItemsOfRecord:record contentInsets:insets];
++    [self layoutDecorationItemsOfRecord:record];
++}
++
++#pragma mark - Boundary and decoration items
++
++/// The container a boundary item is sized and aligned in, across the scroll axis.
++- (CGRect)containerForBoundaryItem:(IBPNSCollectionLayoutBoundarySupplementaryItem *)item
++                          ofRecord:(IBPCompositionalSectionRecord *)record
++                     contentInsets:(IBPNSDirectionalEdgeInsets)sectionInsets {
++    BOOL vertical = self.isVertical;
++    CGSize size = collectionContainer.contentSize;
++    IBPNSDirectionalEdgeInsets insets = item.contentInsets;
++    CGFloat leading = vertical ? insets.leading : insets.top;
++    CGFloat trailing = vertical ? insets.trailing : insets.bottom;
++    if (record.section.supplementariesFollowContentInsets) {
++        leading += vertical ? sectionInsets.leading : sectionInsets.top;
++        trailing += vertical ? sectionInsets.trailing : sectionInsets.bottom;
++    }
++    CGFloat extent = MAX(0, (vertical ? size.width : size.height) - leading - trailing);
++    return IBPRectMake(record.start, leading, record.end - record.start, extent, vertical);
++}
++
++- (CGSize)sizeOfBoundaryItem:(IBPNSCollectionLayoutBoundarySupplementaryItem *)item
++                    ofRecord:(IBPCompositionalSectionRecord *)record
++                 inContainer:(CGRect)containerRect {
++    NSValue *measured = [record measuredSizeOfBoundaryItem:item];
++    if (measured) return [measured CGSizeValue];
++    // Along the scroll axis fractions refer to the visible extent; the section's own
++    // extent depends on this very size.
++    CGSize size = containerRect.size;
++    if (self.isVertical) size.height = collectionContainer.contentSize.height; else size.width = collectionContainer.contentSize.width;
++    IBPNSCollectionLayoutContainer *container = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:size contentInsets:IBPNSDirectionalEdgeInsetsZero];
++    return [item.layoutSize effectiveSizeForContainer:container];
++}
++
++/// Space the items on one side add to the section. Items on the same side share it.
++- (CGFloat)boundaryExtentOfRecord:(IBPCompositionalSectionRecord *)record side:(NSInteger)side {
++    BOOL vertical = self.isVertical;
++    CGFloat extent = 0;
++    for (IBPNSCollectionLayoutBoundarySupplementaryItem *item in record.boundaryItems) {
++        if (!item.extendsBoundary || IBPBoundarySide(item.alignment, vertical) != side) continue;
++        CGRect container = [self containerForBoundaryItem:item ofRecord:record contentInsets:record.solver.contentInsets];
++        CGSize size = [self sizeOfBoundaryItem:item ofRecord:record inContainer:container];
++        extent = MAX(extent, vertical ? size.height : size.width);
++    }
++    return extent;
++}
++
++- (void)layoutBoundaryItemsOfRecord:(IBPCompositionalSectionRecord *)record contentInsets:(IBPNSDirectionalEdgeInsets)insets {
++    NSMutableArray<UICollectionViewLayoutAttributes *> *boundaryAttributes = [[NSMutableArray alloc] init];
++    NSIndexPath *indexPath = [NSIndexPath indexPathForItem:0 inSection:record.sectionIndex];
++    for (IBPNSCollectionLayoutBoundarySupplementaryItem *item in record.boundaryItems) {
++        CGRect container = [self containerForBoundaryItem:item ofRecord:record contentInsets:insets];
++        CGSize size = [self sizeOfBoundaryItem:item ofRecord:record inContainer:container];
++        IBPNSCollectionLayoutAnchor *anchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPEdgesForAlignment(item.alignment)
++                                                                                 absoluteOffset:item.offset];
++        UICollectionViewLayoutAttributes *attributes =
++            [UICollectionViewLayoutAttributes layoutAttributesForSupplementaryViewOfKind:item.elementKind withIndexPath:indexPath];
++        attributes.frame = [anchor itemFrameForContainerRect:container itemSize:size itemLayoutAnchor:nil];
++        attributes.zIndex = item.zIndex;
++        [boundaryAttributes addObject:attributes];
++    }
++    record.boundaryAttributes = boundaryAttributes;
++}
++
++/// A background covers the whole section, headers and footers included.
++- (void)layoutDecorationItemsOfRecord:(IBPCompositionalSectionRecord *)record {
++    BOOL vertical = self.isVertical;
++    IBPNSDirectionalEdgeInsets containerInsets = collectionContainer.effectiveContentInsets;
++    CGSize containerSize = collectionContainer.effectiveContentSize;
++    CGRect sectionFrame = IBPRectMake(record.start, vertical ? containerInsets.leading : containerInsets.top,
++                                      record.end - record.start, vertical ? containerSize.width : containerSize.height, vertical);
++
++    NSMutableArray<UICollectionViewLayoutAttributes *> *decorationAttributes = [[NSMutableArray alloc] init];
++    NSIndexPath *indexPath = [NSIndexPath indexPathForItem:0 inSection:record.sectionIndex];
++    for (IBPNSCollectionLayoutDecorationItem *item in record.section.decorationItems) {
++        IBPNSDirectionalEdgeInsets insets = item.contentInsets;
++        CGRect frame = CGRectMake(CGRectGetMinX(sectionFrame) + insets.leading, CGRectGetMinY(sectionFrame) + insets.top,
++                                  MAX(0, CGRectGetWidth(sectionFrame) - insets.leading - insets.trailing),
++                                  MAX(0, CGRectGetHeight(sectionFrame) - insets.top - insets.bottom));
++        UICollectionViewLayoutAttributes *attributes =
++            [UICollectionViewLayoutAttributes layoutAttributesForDecorationViewOfKind:item.elementKind withIndexPath:indexPath];
++        attributes.frame = frame;
++        attributes.zIndex = item.zIndex;
++        [decorationAttributes addObject:attributes];
++    }
++    record.decorationAttributes = decorationAttributes;
++}
+ 
+-        for (IBPNSCollectionLayoutDecorationItem *decorationItem in layoutSection.decorationItems) {
+-            UICollectionViewLayoutAttributes *layoutAttributes = [UICollectionViewLayoutAttributes layoutAttributesForDecorationViewOfKind:decorationItem.elementKind withIndexPath:[NSIndexPath indexPathForItem:0 inSection:sectionIndex]];
+-
+-            CGRect frame = CGRectZero;
+-            frame.origin = sectionOrigin;
+-            frame.size = collectionContainer.effectiveContentSize;
++/// Attributes of the item, moved while it is pinned. The unpinned ones are kept.
++- (UICollectionViewLayoutAttributes *)displayedAttributes:(UICollectionViewLayoutAttributes *)attributes
++                                          forBoundaryItem:(IBPNSCollectionLayoutBoundarySupplementaryItem *)item
++                                                 ofRecord:(IBPCompositionalSectionRecord *)record {
++    BOOL vertical = self.isVertical;
++    NSInteger side = IBPBoundarySide(item.alignment, vertical);
++    if (!item.pinToVisibleBounds || side == 0) return attributes;
+ 
+-            if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                frame.size.height = CGRectGetMaxY(contentFrame) - sectionOrigin.y + layoutSection.contentInsets.bottom;
+-            }
+-            if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                frame.size.width = CGRectGetMaxX(contentFrame) - sectionOrigin.x;
+-            }
+-
+-            frame.origin.x += decorationItem.contentInsets.leading;
+-            frame.origin.y += decorationItem.contentInsets.top;
+-            frame.size.width -= decorationItem.contentInsets.leading + decorationItem.contentInsets.trailing;
+-            frame.size.height -= decorationItem.contentInsets.top + decorationItem.contentInsets.bottom;
++    UICollectionView *collectionView = self.collectionView;
++    UIEdgeInsets insets = collectionView.contentInset;
++    if (@available(iOS 11.0, *)) {
++        if ([collectionView respondsToSelector:@selector(adjustedContentInset)]) insets = collectionView.adjustedContentInset;
++    }
++    CGRect bounds = collectionView.bounds;
++    CGFloat visibleStart = IBPRectStart(bounds, vertical) + (vertical ? insets.top : insets.left);
++    CGFloat visibleEnd = IBPRectEnd(bounds, vertical) - (vertical ? insets.bottom : insets.right);
++    if (record != globalRecord) {
++        // Stay clear of the layout's own pinned items.
++        visibleStart += [self pinnedExtentOfGlobalItemsOnSide:-1];
++        visibleEnd -= [self pinnedExtentOfGlobalItemsOnSide:1];
++    }
++
++    // Pinned items stay inside their section and never cover its opposite boundary.
++    CGFloat start = IBPRectStart(attributes.frame, vertical);
++    CGFloat extent = IBPRectEnd(attributes.frame, vertical) - start;
++    CGFloat pinned;
++    if (side < 0) {
++        CGFloat limit = record.end - [self boundaryExtentOfRecord:record side:1] - extent;
++        pinned = MAX(start, MIN(visibleStart, limit));
++    } else {
++        CGFloat limit = record.start + [self boundaryExtentOfRecord:record side:-1];
++        pinned = MIN(start, MAX(visibleEnd - extent, limit));
++    }
++    if (pinned == start) return attributes;
++    attributes = [attributes copy];
++    attributes.frame = IBPRectByMoving(attributes.frame, pinned - start, vertical);
++    return attributes;
++}
++
++- (CGFloat)pinnedExtentOfGlobalItemsOnSide:(NSInteger)side {
++    BOOL vertical = self.isVertical;
++    CGFloat extent = 0;
++    for (NSUInteger i = 0; i < globalRecord.boundaryAttributes.count; i++) {
++        IBPNSCollectionLayoutBoundarySupplementaryItem *item = [globalRecord.boundaryItems objectAtIndex:i];
++        if (!item.pinToVisibleBounds || IBPBoundarySide(item.alignment, vertical) != side) continue;
++        CGRect frame = [[globalRecord.boundaryAttributes objectAtIndex:i] frame];
++        extent = MAX(extent, IBPRectEnd(frame, vertical) - IBPRectStart(frame, vertical));
++    }
++    return extent;
++}
++
++#pragma mark - Estimated sizes
++
++/// Asks the elements in rect whose size is only estimated for their real size, and lays
++/// out again with the answers. Each element is asked once per preparation.
++- (void)resolveEstimatedElementsInRect:(CGRect)rect {
++    // A query beyond the bounds, such as the prefetching one, displays nothing there; do
++    // not make the data source create cells for it.
++    CGRect bounds = self.collectionView.bounds;
++    if (CGRectContainsRect(rect, bounds)) rect = bounds;
++
++    CGSize previousSize = self.collectionViewContentSize;
++    BOOL changed = NO;
++    measuredItems = NO;
++    // A pass can shrink elements and so bring more of them into rect.
++    for (BOOL again = YES; again;) {
++        again = NO;
++        for (NSUInteger i = 0; i < records.count; i++) {
++            IBPCompositionalSectionRecord *record = [records objectAtIndex:i];
++            if (![self record:record canHaveElementsInRect:rect]) continue;
++            BOOL recordChanged = [self measureBoundaryItemsOfRecord:record inRect:rect];
++            if (record.hasEstimatedItems && !record.scrollsOrthogonally) {
++                for (UICollectionViewLayoutAttributes *attributes in [record itemAttributesInRect:rect]) {
++                    if ([self measureItemWithAttributes:attributes inRecord:record]) recordChanged = YES;
++                }
++            }
++            if (recordChanged) {
++                [self layoutSectionsFromIndex:i];
++                changed = again = YES;
++            }
++        }
++        if ([self measureBoundaryItemsOfRecord:globalRecord inRect:rect]) {
++            [self layoutSectionsFromIndex:0];
++            changed = again = YES;
++        }
++    }
++    // An item that is just as tall as estimated can still be the tallest one so far.
++    if (measuredItems) [self reportEmbeddedCrossExtent];
++    if (changed && !CGSizeEqualToSize(previousSize, self.collectionViewContentSize)) [self contentSizeDidChange];
++}
++
++/// The collection view reads the content size before it asks for attributes; make it
++/// read the size again.
++- (void)contentSizeDidChange {
++    UICollectionView *collectionView = self.collectionView;
++    if ([collectionView respondsToSelector:@selector(collectionViewData)]) {
++        id data = [(id)collectionView collectionViewData];
++        // Before a pending preparation this size is out of date, and the data would keep it.
++        BOOL pending = [data respondsToSelector:@selector(layoutIsPrepared)] && ![data layoutIsPrepared];
++        if (!pending && [data respondsToSelector:@selector(invalidateLayoutAttributes)]) [data invalidateLayoutAttributes];
++    }
++    [collectionView setNeedsLayout];
++}
++
++/// Returns YES if the measured size differs from the one laid out.
++- (BOOL)measureItemWithAttributes:(UICollectionViewLayoutAttributes *)attributes inRecord:(IBPCompositionalSectionRecord *)record {
++    NSIndexPath *indexPath = attributes.indexPath;
++    IBPNSCollectionLayoutSize *layoutSize = [record layoutItemForItem:indexPath.item].layoutSize;
++    if (!IBPIsEstimated(layoutSize) || [record measuredSizeOfItem:indexPath.item]) return NO;
++
++    measuredItems = YES;
++    CGSize proposed = attributes.size;
++    // Recorded before the data source runs, so a nested query cannot measure it again.
++    [record setMeasuredSize:proposed ofItem:indexPath.item];
++    UICollectionView *collectionView = self.collectionView;
++    UICollectionViewCell *cell = [collectionView.dataSource collectionView:collectionView cellForItemAtIndexPath:indexPath];
++    if (!cell) return NO;
+ 
+-            layoutAttributes.zIndex = decorationItem.zIndex;
++    CGSize size = [self sizeOfView:cell fittingAttributes:attributes layoutSize:layoutSize];
++    // The cell was only needed for its size; hand it back for the display pass.
++    if ([collectionView respondsToSelector:@selector(reuseCell:)] && cell.reuseIdentifier.length > 0) {
++        [(id)collectionView reuseCell:cell];
++    }
++    [record setMeasuredSize:size ofItem:indexPath.item];
++    return !CGSizeEqualToSize(size, proposed);
++}
+ 
+-            layoutAttributes.frame = frame;
+-            NSIndexPath *indexPath = [NSIndexPath indexPathForItem:0 inSection:sectionIndex];
+-            cachedDecorationAttributes[indexPath] = layoutAttributes;
+-        }
++- (BOOL)measureBoundaryItemsOfRecord:(IBPCompositionalSectionRecord *)record inRect:(CGRect)rect {
++    BOOL changed = NO;
++    UICollectionView *collectionView = self.collectionView;
++    id<UICollectionViewDataSource> dataSource = collectionView.dataSource;
++    for (NSUInteger i = 0; i < record.boundaryAttributes.count; i++) {
++        IBPNSCollectionLayoutBoundarySupplementaryItem *item = [record.boundaryItems objectAtIndex:i];
++        if (!IBPIsEstimated(item.layoutSize) || [record measuredSizeOfBoundaryItem:item]) continue;
++        UICollectionViewLayoutAttributes *attributes = [record.boundaryAttributes objectAtIndex:i];
++        CGRect displayed = [self displayedAttributes:attributes forBoundaryItem:item ofRecord:record].frame;
++        if (!CGRectIntersectsRect(displayed, rect)) continue;
++
++        [record setMeasuredSize:attributes.size ofBoundaryItem:item];
++        if (![dataSource respondsToSelector:@selector(collectionView:viewForSupplementaryElementOfKind:atIndexPath:)]) continue;
++        UICollectionReusableView *view = [dataSource collectionView:collectionView
++                                  viewForSupplementaryElementOfKind:item.elementKind
++                                                        atIndexPath:attributes.indexPath];
++        if (!view) continue;
++        CGSize size = [self sizeOfView:view fittingAttributes:attributes layoutSize:item.layoutSize];
++        if ([collectionView respondsToSelector:@selector(reuseSupplementaryView:)] &&
++            [view respondsToSelector:@selector(pstSetLayoutAttributes:)] && view.reuseIdentifier.length > 0) {
++            [(id)view pstSetLayoutAttributes:attributes]; // names the queue the view goes to
++            [(id)collectionView reuseSupplementaryView:view];
++        }
++        [record setMeasuredSize:size ofBoundaryItem:item];
++        if (!CGSizeEqualToSize(size, attributes.size)) changed = YES;
++    }
++    return changed;
++}
++
++/// The size view wants on the estimated axes of layoutSize; the proposed one on the others.
++- (CGSize)sizeOfView:(UICollectionReusableView *)view
++   fittingAttributes:(UICollectionViewLayoutAttributes *)attributes
++          layoutSize:(IBPNSCollectionLayoutSize *)layoutSize {
++    BOOL estimatesWidth = layoutSize.widthDimension.isEstimated, estimatesHeight = layoutSize.heightDimension.isEstimated;
++    CGSize proposed = attributes.size;
++    // A recycled view is still hidden for reuse and would put off its layout.
++    if ([view respondsToSelector:@selector(pstSetHiddenForReuse:)]) [(id)view pstSetHiddenForReuse:NO];
++    view.frame = attributes.frame;
++    [view setNeedsLayout];
++    [view layoutIfNeeded];
++
++    // A cell's constraints are inside its content view.
++    BOOL isCell = [view isKindOfClass:[UICollectionViewCell class]];
++    UIView *content = isCell ? [(UICollectionViewCell *)view contentView] : view;
++    Class base = isCell ? [UICollectionViewCell class] : [UICollectionReusableView class];
++    BOOL hasConstraints = [content respondsToSelector:@selector(constraints)] && content.constraints.count > 0;
++
++    // The app's own answers come first: preferred attributes, then manual layout.
++    CGSize fitted = CGSizeZero;
++    if (IBPOverrides(view, @selector(preferredLayoutAttributesFittingAttributes:), base)) {
++        fitted = [view preferredLayoutAttributesFittingAttributes:[attributes copy]].size;
++    } else if (!hasConstraints && IBPOverrides(view, @selector(sizeThatFits:), base)) {
++        fitted = [view sizeThatFits:CGSizeMake(estimatesWidth ? CGFLOAT_MAX : proposed.width,
++                                               estimatesHeight ? CGFLOAT_MAX : proposed.height)];
++    } else if ([content respondsToSelector:@selector(systemLayoutSizeFittingSize:withHorizontalFittingPriority:verticalFittingPriority:)]) {
++        // A size that is not estimated is a given: text wraps to that width.
++        fitted = [content systemLayoutSizeFittingSize:proposed
++                        withHorizontalFittingPriority:estimatesWidth ? UILayoutPriorityFittingSizeLevel : UILayoutPriorityRequired
++                              verticalFittingPriority:estimatesHeight ? UILayoutPriorityFittingSizeLevel : UILayoutPriorityRequired];
++    } else if ([content respondsToSelector:@selector(systemLayoutSizeFittingSize:)]) {
++        fitted = [content systemLayoutSizeFittingSize:CGSizeZero]; // UILayoutFittingCompressedSize
++    }
++
++    CGSize size = proposed;
++    if (estimatesWidth && fitted.width > 0 && fitted.width < CGFLOAT_MAX) size.width = fitted.width;
++    if (estimatesHeight && fitted.height > 0 && fitted.height < CGFLOAT_MAX) size.height = fitted.height;
++    return size;
++}
++
++#pragma mark - Orthogonal sections
++
++/// Extent of an orthogonal section's scroll view along this layout's scroll axis.
++- (CGFloat)scrollerExtentForRecord:(IBPCompositionalSectionRecord *)record {
++    if (record.measuredScrollerExtent > 0) return record.measuredScrollerExtent;
++    IBPCollectionCompositionalLayoutSolver *solver = record.solver;
++    IBPNSDirectionalEdgeInsets outsets = solver.groupOutsets;
++    return self.isVertical
++        ? MIN(CGRectGetHeight(solver.layoutFrame) + outsets.top + outsets.bottom, collectionContainer.contentSize.height)
++        : MIN(CGRectGetWidth(solver.layoutFrame) + outsets.leading + outsets.trailing, collectionContainer.contentSize.width);
++}
++
++- (CGRect)scrollerFrameForRecord:(IBPCompositionalSectionRecord *)record {
++    CGSize size = collectionContainer.contentSize;
++    return IBPRectMake(record.contentStart, 0, record.contentEnd - record.contentStart, self.isVertical ? size.width : size.height, self.isVertical);
++}
+ 
+-        CGRect insetsContentFrame = contentFrame;
+-        if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-            insetsContentFrame.origin.y += self.containerSection.contentInsets.bottom + layoutSection.contentInsets.bottom;
+-        }
+-        if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-            insetsContentFrame.origin.x += self.containerSection.contentInsets.trailing + layoutSection.contentInsets.trailing;
+-        }
+-        if (!CGRectIsEmpty(contentFrame)) {
+-            contentFrame = CGRectUnion(contentFrame, insetsContentFrame);
++- (void)installScrollerForRecord:(IBPCompositionalSectionRecord *)record restoringOffset:(NSValue *)previousOffset {
++    UICollectionView *collectionView = self.collectionView;
++    UICollectionView *scrollView = [self scrollViewForRecord:record];
++    if (@available(iOS 11.0, *)) {
++        if ([scrollView respondsToSelector:@selector(setContentInsetAdjustmentBehavior:)] && [collectionView respondsToSelector:@selector(contentInsetAdjustmentBehavior)]) {
++            scrollView.contentInsetAdjustmentBehavior = collectionView.contentInsetAdjustmentBehavior;
+         }
++    }
++    scrollView.frame = [self scrollerFrameForRecord:record];
+ 
+-        if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-            contentFrame.size.height += self.configuration.interSectionSpacing;
+-        }
+-        if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-            contentFrame.size.width += self.configuration.interSectionSpacing;
++    if (record.section.orthogonalScrollingBehavior == IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPagingCentered) {
++        // Room before the first and after the last group so that both can be centered.
++        IBPNSDirectionalEdgeInsets insets = record.solver.contentInsets;
++        IBPNSDirectionalEdgeInsets outsets = record.solver.groupOutsets;
++        CGSize container = collectionContainer.contentSize;
++        CGSize group = record.solver.layoutFrame.size;
++        if (self.isVertical) {
++            CGFloat margin = (container.width - group.width) / 2;
++            scrollView.contentInset = UIEdgeInsetsMake(0, MAX(0, margin - insets.leading - outsets.leading), 0, MAX(0, margin - insets.trailing - outsets.trailing));
++        } else {
++            CGFloat margin = (container.height - group.height) / 2;
++            scrollView.contentInset = UIEdgeInsetsMake(MAX(0, margin - insets.top - outsets.top), 0, MAX(0, margin - insets.bottom - outsets.bottom), 0);
+         }
++        scrollView.contentOffset = CGPointMake(-scrollView.contentInset.left, -scrollView.contentInset.top);
+     }
++    if (previousOffset) scrollView.contentOffset = [previousOffset CGPointValue];
++
++    [collectionView addSubview:scrollView];
++    record.scroller = [[IBPCollectionViewOrthogonalScrollerSectionController alloc] initWithSectionIndex:record.sectionIndex
++                                                                                        collectionView:collectionView
++                                                                                            scrollView:scrollView];
+ }
+ 
+-- (UICollectionView *)setupOrthogonalScrollViewForSection:(IBPNSCollectionLayoutSection *)section {
++- (UICollectionView *)scrollViewForRecord:(IBPCompositionalSectionRecord *)record {
++    IBPNSCollectionLayoutSection *section = record.section;
+     IBPUICollectionViewCompositionalLayoutConfiguration *configuration = [IBPUICollectionViewCompositionalLayoutConfiguration defaultConfiguration];
+-    configuration.scrollDirection = self.scrollDirection == UICollectionViewScrollDirectionVertical ? UICollectionViewScrollDirectionHorizontal : UICollectionViewScrollDirectionVertical;
+-
+-    IBPNSCollectionLayoutSection *orthogonalSection = section.copy;
+-    orthogonalSection.contentInsets = IBPNSDirectionalEdgeInsetsZero;
+-    orthogonalSection.boundarySupplementaryItems = @[];
+-    orthogonalSection.decorationItems = @[];
+-    orthogonalSection.orthogonalScrollingBehavior = IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorNone;
++    configuration.scrollDirection = self.isVertical ? UICollectionViewScrollDirectionHorizontal : UICollectionViewScrollDirectionVertical;
+ 
+-    IBPNSCollectionLayoutSize *orthogonalGroupSize = section.group.layoutSize;
+-    IBPNSCollectionLayoutDimension *widthDimension = orthogonalGroupSize.widthDimension;
+-    IBPNSCollectionLayoutDimension *heightDimension = orthogonalGroupSize.heightDimension;
++    // The embedded layout's container is the scroll view, not the section, so the
++    // group keeps the size already resolved here. Copying a section copies its group.
++    IBPNSCollectionLayoutSection *embeddedSection = [section copy];
++    embeddedSection.contentInsets = IBPNSDirectionalEdgeInsetsZero;
++    embeddedSection.boundarySupplementaryItems = @[];
++    embeddedSection.orthogonalScrollingBehavior = IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorNone;
++    // Decorations belong to this layout, but still raise the items above them.
++    embeddedSection.itemsAreAboveBackground = section.hasBackgroundDecorationItem;
++    embeddedSection.decorationItems = @[];
++    IBPNSCollectionLayoutSize *groupSize = section.group.layoutSize;
++    CGSize resolved = record.solver.layoutFrame.size;
++    embeddedSection.group.layoutSize = [IBPNSCollectionLayoutSize
++        sizeWithWidthDimension:groupSize.widthDimension.isEstimated ? [IBPNSCollectionLayoutDimension estimatedDimension:resolved.width]
++                                                                    : [IBPNSCollectionLayoutDimension absoluteDimension:resolved.width]
++               heightDimension:groupSize.heightDimension.isEstimated ? [IBPNSCollectionLayoutDimension estimatedDimension:resolved.height]
++                                                                     : [IBPNSCollectionLayoutDimension absoluteDimension:resolved.height]];
++
++    IBPUICollectionViewCompositionalLayout *layout = [[IBPUICollectionViewCompositionalLayout alloc] initWithSection:embeddedSection configuration:configuration];
++    layout.parent = self;
++    layout.embeddedScrollingBehavior = section.orthogonalScrollingBehavior;
++    layout.embeddedContentInsets = record.solver.contentInsets;
+ 
+-    if (widthDimension.isFractionalWidth) {
+-        widthDimension = self.scrollDirection == UICollectionViewScrollDirectionVertical ? widthDimension : [IBPNSCollectionLayoutDimension fractionalWidthDimension:MAX(1, widthDimension.dimension)];
+-    }
+-    if (widthDimension.isFractionalHeight) {
+-        widthDimension = self.scrollDirection == UICollectionViewScrollDirectionVertical ? widthDimension : [IBPNSCollectionLayoutDimension fractionalWidthDimension:MAX(1, widthDimension.dimension)];
+-    }
+-    if (widthDimension.isAbsolute) {
+-        widthDimension = [IBPNSCollectionLayoutDimension absoluteDimension:widthDimension.dimension];
+-    }
+-
+-    if (heightDimension.isFractionalWidth) {
+-        heightDimension = self.scrollDirection == UICollectionViewScrollDirectionVertical ? [IBPNSCollectionLayoutDimension fractionalHeightDimension:MAX(1, heightDimension.dimension)] : heightDimension;
+-    }
+-    if (heightDimension.isFractionalHeight) {
+-        heightDimension = self.scrollDirection == UICollectionViewScrollDirectionVertical ? [IBPNSCollectionLayoutDimension fractionalHeightDimension:MAX(1, heightDimension.dimension)] : heightDimension;
+-    }
+-    if (heightDimension.isAbsolute) {
+-        heightDimension = [IBPNSCollectionLayoutDimension absoluteDimension:heightDimension.dimension];
+-    }
+-
+-    orthogonalSection.group.layoutSize = [IBPNSCollectionLayoutSize sizeWithWidthDimension:widthDimension heightDimension:heightDimension];
+-    IBPUICollectionViewCompositionalLayout *collectionViewLayout = [[IBPUICollectionViewCompositionalLayout alloc] initWithSection:orthogonalSection
+-                                                                                                                     configuration:configuration];
+-    collectionViewLayout.parent = self;
+-    collectionViewLayout.containerSection = section;
+-
+-    IBPCollectionViewOrthogonalScrollerEmbeddedScrollView *scrollView = [[IBPCollectionViewOrthogonalScrollerEmbeddedScrollView alloc] initWithFrame:CGRectZero
+-                                                                                                                                collectionViewLayout:collectionViewLayout];
++    UICollectionView *scrollView = [[IBPCollectionViewOrthogonalScrollerEmbeddedScrollView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
+     scrollView.backgroundColor = UIColor.clearColor;
+     scrollView.directionalLockEnabled = YES;
+     scrollView.showsHorizontalScrollIndicator = NO;
+     scrollView.showsVerticalScrollIndicator = NO;
+-	scrollView.clipsToBounds = NO;
++    scrollView.clipsToBounds = NO;
++    // Between a background (0) and the section's headers and footers (1).
++    if (section.hasBackgroundDecorationItem) scrollView.layer.zPosition = 0.5;
+ 
+     switch (section.orthogonalScrollingBehavior) {
+         case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorNone:
+         case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorContinuous:
+         case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorContinuousGroupLeadingBoundary:
+-            scrollView.pagingEnabled = NO;
+             break;
+         case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorPaging:
+             scrollView.pagingEnabled = YES;
+             break;
+         case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPaging:
+-            scrollView.pagingEnabled = NO;
+-            scrollView.decelerationRate = UIScrollViewDecelerationRateFast;
+-            break;
+         case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPagingCentered:
+-            scrollView.pagingEnabled = NO;
+             scrollView.decelerationRate = UIScrollViewDecelerationRateFast;
+             break;
+     }
+-
+     return scrollView;
+ }
+ 
+-- (UICollectionViewLayoutAttributes *)prepareLayoutForBoundaryItem:(IBPNSCollectionLayoutBoundarySupplementaryItem *)boundaryItem
+-                                                    containerFrame:(CGRect)containerFrame
+-                                                      sectionIndex:(NSInteger)sectionIndex {
+-    NSIndexPath *indexPath = [NSIndexPath indexPathForItem:0 inSection:sectionIndex];
+-    UICollectionViewLayoutAttributes *layoutAttributes = [UICollectionViewLayoutAttributes layoutAttributesForSupplementaryViewOfKind:boundaryItem.elementKind
+-                                                                                                                        withIndexPath:indexPath];
+-    IBPNSCollectionLayoutContainer *itemContainer = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:containerFrame.size
+-                                                                                                  contentInsets:IBPNSDirectionalEdgeInsetsZero];
+-    CGSize itemSize = [boundaryItem.layoutSize effectiveSizeForContainer:itemContainer];
+-
+-    IBPNSCollectionLayoutAnchor *containerAnchor;
+-    switch (boundaryItem.alignment) {
+-        case IBPNSRectAlignmentNone:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeNone];
+-            break;
+-        case IBPNSRectAlignmentTop:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeTop];
+-            break;
+-        case IBPNSRectAlignmentTopLeading:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeTop | IBPNSDirectionalRectEdgeLeading];
+-            break;
+-        case IBPNSRectAlignmentLeading:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeLeading];
+-            break;
+-        case IBPNSRectAlignmentBottomLeading:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeBottom | IBPNSDirectionalRectEdgeLeading];
+-            break;
+-        case IBPNSRectAlignmentBottom:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeBottom];
+-            break;
+-        case IBPNSRectAlignmentBottomTrailing:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeBottom | IBPNSDirectionalRectEdgeTrailing];
+-            break;
+-        case IBPNSRectAlignmentTrailing:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeTrailing];
+-            break;
+-        case IBPNSRectAlignmentTopTrailing:
+-            containerAnchor = [IBPNSCollectionLayoutAnchor layoutAnchorWithEdges:IBPNSDirectionalRectEdgeTop | IBPNSDirectionalRectEdgeTrailing];
+-            break;
+-    }
+-
+-    CGRect itemFrame = [containerAnchor itemFrameForContainerRect:containerFrame itemSize:itemSize itemLayoutAnchor:nil];
+-
+-    if ((containerAnchor.edges & IBPNSDirectionalRectEdgeTrailing) == IBPNSDirectionalRectEdgeTrailing) {
+-        itemFrame.origin.x += itemSize.width;
+-    }
+-    if ((containerAnchor.edges & IBPNSDirectionalRectEdgeBottom) == IBPNSDirectionalRectEdgeBottom) {
+-        itemFrame.origin.y += itemSize.height;
+-    }
+-
+-    layoutAttributes.frame = itemFrame;
+-    layoutAttributes.zIndex = boundaryItem.zIndex;
+-
+-    return layoutAttributes;
++/// An embedded layout tells its parent how tall its measured cells are.
++- (void)reportEmbeddedCrossExtent {
++    IBPUICollectionViewCompositionalLayout *parent = self.parent;
++    IBPCompositionalSectionRecord *record = records.lastObject;
++    if (!parent || !record.section) return;
++    IBPNSCollectionLayoutSize *groupSize = record.section.group.layoutSize;
++    BOOL parentIsVertical = !self.isVertical;
++    if (!(parentIsVertical ? groupSize.heightDimension : groupSize.widthDimension).isEstimated) return;
++
++    CGFloat extent = 0;
++    for (NSInteger item = 0; item < record.itemCount; item++) {
++        if (![record measuredSizeOfItem:item]) continue;
++        extent = MAX(extent, IBPRectEnd([record attributesForItem:item].frame, parentIsVertical));
++    }
++    IBPNSDirectionalEdgeInsets outsets = record.solver.groupOutsets;
++    [parent embeddedSection:record.sectionIndex resolvedExtent:extent + (parentIsVertical ? outsets.bottom : outsets.trailing)];
++}
++
++- (void)embeddedSection:(NSInteger)sectionIndex resolvedExtent:(CGFloat)extent {
++    if (sectionIndex >= (NSInteger)records.count) return;
++    IBPCompositionalSectionRecord *record = [records objectAtIndex:sectionIndex];
++    if (extent <= 0 || fabs(extent - (record.contentEnd - record.contentStart)) < 0.5) return;
++    record.measuredScrollerExtent = extent;
++    [self layoutSectionsFromIndex:sectionIndex];
++    [self contentSizeDidChange];
+ }
+ 
++#pragma mark - UICollectionViewLayout
++
+ - (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect {
+-    NSMutableArray<UICollectionViewLayoutAttributes *> *layoutAttributes = [[NSMutableArray alloc] init];
+-    NSArray *itemAttributes = [cachedItemAttributes.allValues sortedArrayUsingComparator:^NSComparisonResult(UICollectionViewLayoutAttributes * _Nonnull attrs1, UICollectionViewLayoutAttributes * _Nonnull attrs2) {
+-        switch (self.scrollDirection) {
+-            case UICollectionViewScrollDirectionVertical:
+-                return CGRectGetMinY(attrs1.frame) > CGRectGetMinY(attrs2.frame);
+-            case UICollectionViewScrollDirectionHorizontal:
+-                return CGRectGetMinX(attrs1.frame) > CGRectGetMinX(attrs2.frame);
+-        }
+-    }];
+-
+-    for (NSInteger i = 0; i < itemAttributes.count; i++) {
+-        UICollectionViewLayoutAttributes *attributes = itemAttributes[i];
+-        if (!CGRectIntersectsRect(attributes.frame, rect)) {
++    // Without an extent nothing is visible, and -prepareLayout has kept the old records,
++    // which may name items the data source no longer has.
++    CGRect bounds = self.collectionView.bounds;
++    if (!collectionContainer || CGRectIsEmpty(bounds)) return @[];
++    [self resolveEstimatedElementsInRect:rect];
++
++    NSMutableArray<UICollectionViewLayoutAttributes *> *decorations = [[NSMutableArray alloc] init];
++    NSMutableArray<UICollectionViewLayoutAttributes *> *supplementaries = [[NSMutableArray alloc] init];
++    NSMutableArray<UICollectionViewLayoutAttributes *> *cells = [[NSMutableArray alloc] init];
++    for (IBPCompositionalSectionRecord *record in [records arrayByAddingObject:globalRecord]) {
++        if (record != globalRecord && ![self record:record canHaveElementsInRect:rect]) {
++            record.showsBackground = NO;
+             continue;
+         }
+-
+-        NSIndexPath *indexPath = attributes.indexPath;
+-        IBPNSCollectionLayoutItem *layoutItem = [solvers[indexPath.section] layoutItemAtIndexPath:indexPath];
+-        IBPNSCollectionLayoutSize *layoutSize = layoutItem.layoutSize;
+-        if (layoutSize.widthDimension.isEstimated || layoutSize.heightDimension.isEstimated) {
+-            UICollectionViewCell *cell = [self.collectionView.dataSource collectionView:self.collectionView cellForItemAtIndexPath:attributes.indexPath];
+-            if (cell) {
+-                CGSize containerSize = self.collectionViewContentSize;
+-                if (!layoutSize.widthDimension.isEstimated) {
+-                    containerSize.width = CGRectGetWidth(attributes.frame);
+-                }
+-                if (!layoutSize.heightDimension.isEstimated) {
+-                    containerSize.height = CGRectGetHeight(attributes.frame);
+-                }
+-
+-                CGFloat containerWidth = containerSize.width;
+-                CGFloat containerHeight = containerSize.height;
+-
+-                CGRect cellFrame = cell.frame;
+-                cellFrame.size = containerSize;
+-                cell.frame = cellFrame;
+-                [cell setNeedsLayout];
+-                [cell layoutIfNeeded];
+-
+-                // systemLayoutSizeFittingSize: and UILayoutFittingCompressedSize are
+-                // iOS 8. Use the self-sizing fitting API where it exists and fall
+-                // back to -sizeThatFits: (iOS 2+) on the legacy target.
+-                CGSize fitSize;
+-                if (@available(iOS 8.0, *)) {
+-                    fitSize = [cell systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+-                } else {
+-                    fitSize = [cell sizeThatFits:containerSize];
+-                }
+-
+-                if (!layoutSize.widthDimension.isEstimated) {
+-                    fitSize.width = containerWidth;
+-                }
+-                if (!layoutSize.heightDimension.isEstimated) {
+-                    fitSize.height = containerHeight;
+-                }
+-
+-                CGRect frame = attributes.frame;
+-                if (CGRectGetWidth(attributes.frame) != fitSize.width || CGRectGetHeight(attributes.frame) != fitSize.height) {
+-                    for (NSInteger j = i + 1; j < itemAttributes.count; j++) {
+-                        UICollectionViewLayoutAttributes *nextAttributes = itemAttributes[j];
+-                        CGRect nextFrame = nextAttributes.frame;
+-
+-                        switch (self.scrollDirection) {
+-                            case UICollectionViewScrollDirectionVertical:
+-                                if (CGRectGetMinY(nextFrame) > CGRectGetMinY(frame) && CGRectGetMaxX(nextFrame) > CGRectGetMinX(frame) && CGRectGetMinX(nextFrame) < CGRectGetMaxX(frame)) {
+-                                    nextFrame.origin.y += fitSize.height - CGRectGetHeight(nextFrame) + layoutItem.edgeSpacing.bottom.spacing;
+-                                }
+-                                break;
+-                            case UICollectionViewScrollDirectionHorizontal:
+-                                if (CGRectGetMinX(nextFrame) > CGRectGetMinX(frame) && CGRectGetMaxY(nextFrame) > CGRectGetMinY(frame) && CGRectGetMinY(nextFrame) < CGRectGetMaxY(frame)) {
+-                                    nextFrame.origin.x += fitSize.width - CGRectGetWidth(nextFrame) + layoutItem.edgeSpacing.trailing.spacing;
+-                                }
+-                                break;
+-                        }
+-                        nextAttributes.frame = nextFrame;
+-                    }
+-                }
+-
+-                frame.size = fitSize;
+-                attributes.frame = frame;
+-                [layoutAttributes addObject:attributes];
+-
+-                contentFrame = CGRectUnion(contentFrame, frame);
+-
+-                NSMutableDictionary<NSString *, UICollectionViewLayoutAttributes *> *supplementaryAttributes = cachedSupplementaryAttributes;
+-                [layoutItem enumerateSupplementaryItemsWithHandler:^(IBPNSCollectionLayoutSupplementaryItem * _Nonnull supplementaryItem, BOOL * _Nonnull stop) {
+-                    UICollectionViewLayoutAttributes *attributes = [UICollectionViewLayoutAttributes layoutAttributesForSupplementaryViewOfKind:supplementaryItem.elementKind withIndexPath:indexPath];
+-
+-                    IBPNSCollectionLayoutContainer *container = [[IBPNSCollectionLayoutContainer alloc] initWithContentSize:frame.size
+-                                                                                                              contentInsets:IBPNSDirectionalEdgeInsetsZero];
+-                    CGSize size = [supplementaryItem.layoutSize effectiveSizeForContainer:container];
+-                    CGRect supplementaryFrame = [supplementaryItem.containerAnchor itemFrameForContainerRect:frame itemSize:size itemLayoutAnchor:supplementaryItem.itemAnchor];
+-                    attributes.frame = supplementaryFrame;
+-                    attributes.zIndex = supplementaryItem.zIndex;
+-
+-                    supplementaryAttributes[[NSString stringWithFormat:@"%@-%zd-%zd", supplementaryItem.elementKind, indexPath.section, indexPath.item]] = attributes;
+-
+-                    [layoutAttributes addObject:attributes];
+-                }];
+-
+-                continue;
++        NSArray<UICollectionViewLayoutAttributes *> *elements = [self elementsOfRecord:record inRect:rect];
++        if (record.section.visibleItemsInvalidationHandler && !record.scrollsOrthogonally) {
++            // Once per layout pass: point lookups, and the prefetching query that follows a
++            // pass, see what that pass displayed.
++            if (CGRectEqualToRect(rect, bounds) || (CGRectContainsRect(rect, bounds) && !CGRectEqualToRect(record.displayedBounds, bounds))) {
++                elements = [self elements:elements displayedByHandlerOfRecord:record inBounds:bounds];
++            } else {
++                elements = [record displayedElementsForElements:elements];
+             }
+         }
+-
+-        [layoutAttributes addObject:attributes];
+-    }
+-
+-    for (UICollectionViewLayoutAttributes *attributes in cachedSupplementaryAttributes.allValues) {
+-        if (!CGRectIntersectsRect(attributes.frame, rect)) {
+-            continue;
+-        }
+-        [layoutAttributes addObject:attributes];
+-    }
+-    for (UICollectionViewLayoutAttributes *attributes in cachedDecorationAttributes.allValues) {
+-        if (!CGRectIntersectsRect(attributes.frame, rect)) {
+-            continue;
+-        }
+-        [layoutAttributes addObject:attributes];
+-    }
+-
+-    for (NSInteger i = 0; i < layoutAttributesForPinnedSupplementaryItems.count; i++) {
+-        CGPoint contentOffset = self.collectionView.contentOffset;
+-        UICollectionViewLayoutAttributes *attributes = layoutAttributesForPinnedSupplementaryItems[i];
+-        if (!CGRectIntersectsRect(attributes.frame, rect)) {
+-            continue;
+-        }
+-
+-        if (@available(iOS 11.0, *)) {
+-            if ([self.collectionView respondsToSelector:@selector(safeAreaInsets)]) {
+-                if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-                    contentOffset.y += self.collectionView.safeAreaInsets.top;
+-                }
+-                if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-                    contentOffset.x += self.collectionView.safeAreaInsets.left;
+-                }
++        for (UICollectionViewLayoutAttributes *attributes in elements) {
++            switch (attributes.representedElementCategory) {
++                case UICollectionElementCategoryCell: [cells addObject:attributes]; break;
++                case UICollectionElementCategorySupplementaryView: [supplementaries addObject:attributes]; break;
++                case UICollectionElementCategoryDecorationView: [decorations addObject:attributes]; break;
+             }
+         }
+-
+-        CGPoint nextHeaderOrigin = CGPointMake(INFINITY, INFINITY);
+-
+-        if (i + 1 < layoutAttributesForPinnedSupplementaryItems.count) {
+-            UICollectionViewLayoutAttributes *nextHeaderAttributes = layoutAttributesForPinnedSupplementaryItems[i + 1];
+-            nextHeaderOrigin = nextHeaderAttributes.frame.origin;
+-        }
+-
+-        CGRect frame = attributes.frame;
+-        if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-            frame.origin.y = MIN(MAX(contentOffset.y, frame.origin.y), nextHeaderOrigin.y - CGRectGetHeight(frame));
+-        }
+-        if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-            frame.origin.x = MIN(MAX(contentOffset.x, frame.origin.x), nextHeaderOrigin.x - CGRectGetWidth(frame));
+-        }
+-
+-        attributes.frame = frame;
+     }
+ 
+-    return layoutAttributes;
++    // Views are added in this order, which decides between equal zIndexes.
++    [decorations addObjectsFromArray:cells];
++    [decorations addObjectsFromArray:supplementaries];
++    return decorations;
+ }
+ 
+-- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
+-    return cachedItemAttributes[indexPath];
+-}
+-
+-- (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryViewOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)indexPath {
+-    return cachedSupplementaryAttributes[[NSString stringWithFormat:@"%@-%zd-%zd", elementKind, indexPath.section, indexPath.item]];
++/// Cheap test that keeps scrolling independent of the number of sections. Offsets and
++/// badges may reach outside a section, but not by more than a screen.
++- (BOOL)record:(IBPCompositionalSectionRecord *)record canHaveElementsInRect:(CGRect)rect {
++    BOOL vertical = self.isVertical;
++    CGFloat slack = vertical ? collectionContainer.contentSize.height : collectionContainer.contentSize.width;
++    return record.section && record.start - slack <= IBPRectEnd(rect, vertical) && record.end + slack >= IBPRectStart(rect, vertical);
+ }
+ 
+-- (UICollectionViewLayoutAttributes *)layoutAttributesForDecorationViewOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)indexPath {
+-    return cachedDecorationAttributes[[NSString stringWithFormat:@"%@-%zd-%zd", elementKind, indexPath.section, indexPath.item]];
+-}
++- (NSArray<UICollectionViewLayoutAttributes *> *)elementsOfRecord:(IBPCompositionalSectionRecord *)record inRect:(CGRect)rect {
++    NSMutableArray<UICollectionViewLayoutAttributes *> *elements = [[NSMutableArray alloc] init];
++    for (UICollectionViewLayoutAttributes *attributes in record.decorationAttributes) {
++        if (CGRectIntersectsRect(attributes.frame, rect)) [elements addObject:attributes];
++    }
++    // Views are added in front, which decides who gets touches; when the section's
++    // background is about to appear, its scroll view has to move in front again.
++    BOOL showsBackground = elements.count > 0;
++    if (showsBackground && !record.showsBackground && record.scroller) {
++        [record.scroller performSelectorOnMainThread:@selector(bringToFront) withObject:nil waitUntilDone:NO];
++    }
++    record.showsBackground = showsBackground;
+ 
+-- (CGPoint)targetContentOffsetForProposedContentOffset:(CGPoint)proposedContentOffset withScrollingVelocity:(CGPoint)velocity {
+-    switch (self.containerSection.orthogonalScrollingBehavior) {
+-        case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorContinuousGroupLeadingBoundary:
+-        case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPaging:
+-        case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPagingCentered:
+-            return [self orthogonalContentOffsetForProposedContentOffset:proposedContentOffset scrollingVelocity:velocity];
+-        case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorNone:
+-        case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorContinuous:
+-        case IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorPaging:
+-            return [super targetContentOffsetForProposedContentOffset:proposedContentOffset withScrollingVelocity:velocity];
++    for (NSUInteger i = 0; i < record.boundaryAttributes.count; i++) {
++        UICollectionViewLayoutAttributes *attributes = [self displayedAttributes:[record.boundaryAttributes objectAtIndex:i]
++                                                                 forBoundaryItem:[record.boundaryItems objectAtIndex:i]
++                                                                        ofRecord:record];
++        if (CGRectIntersectsRect(attributes.frame, rect)) [elements addObject:attributes];
+     }
++    if (!record.scrollsOrthogonally) {
++        [elements addObjectsFromArray:[record supplementaryAttributesInRect:rect]];
++        [elements addObjectsFromArray:[record itemAttributesInRect:rect]];
++    }
++    return elements;
+ }
+ 
+-- (CGPoint)orthogonalContentOffsetForProposedContentOffset:(CGPoint)proposedContentOffset
+-                                         scrollingVelocity:(CGPoint)velocity {
+-    IBPCollectionCompositionalLayoutSolver *solver = solvers.lastObject;
+-    CGPoint contentOffset = CGPointZero;
+-
+-    CGRect layoutFrame = solver.layoutFrame;
+-    CGFloat interGroupSpacing = solver.layoutSection.interGroupSpacing;
+-
+-    CGFloat width = CGRectGetWidth(layoutFrame);
+-    CGFloat height = CGRectGetHeight(layoutFrame);
+-
+-    CGSize containerSize = self.collectionView.bounds.size;
+-    CGPoint translation = [self.collectionView.panGestureRecognizer translationInView:self.collectionView.superview];
+-
+-    UICollectionViewScrollDirection scrollDirection = self.scrollDirection;
+-    IBPUICollectionLayoutSectionOrthogonalScrollingBehavior orthogonalScrollingBehavior = self.containerSection.orthogonalScrollingBehavior;
+-
+-    if (orthogonalScrollingBehavior == IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorContinuousGroupLeadingBoundary) {
+-        if (scrollDirection == UICollectionViewScrollDirectionVertical) {
+-            contentOffset.y += height * floor(proposedContentOffset.y / height) + interGroupSpacing * floor(proposedContentOffset.y / height) + height * (translation.y < 0 ? 1 : 0);
+-            return contentOffset;
+-        }
+-        if (scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-            contentOffset.x += width * floor(proposedContentOffset.x / width) + interGroupSpacing * floor(proposedContentOffset.x / width) + width * (translation.x < 0 ? 1 : 0);
+-            return contentOffset;
+-        }
++/// Runs visibleItemsInvalidationHandler on copies of the visible elements and returns
++/// the elements with the handler's changes applied.
++- (NSArray<UICollectionViewLayoutAttributes *> *)elements:(NSArray<UICollectionViewLayoutAttributes *> *)elements
++                               displayedByHandlerOfRecord:(IBPCompositionalSectionRecord *)record
++                                                 inBounds:(CGRect)bounds {
++    NSMutableArray<UICollectionViewLayoutAttributes *> *displayed = [[NSMutableArray alloc] init];
++    NSMutableArray<id<IBPNSCollectionLayoutVisibleItem>> *visibleItems = [[NSMutableArray alloc] init];
++    for (UICollectionViewLayoutAttributes *element in elements) {
++        if (!CGRectIntersectsRect(element.frame, bounds)) continue;
++        UICollectionViewLayoutAttributes *attributes = [element copy];
++        NSString *name = attributes.representedElementCategory == UICollectionElementCategoryCell
++            ? [record layoutItemForItem:attributes.indexPath.item].name : nil;
++        [displayed addObject:attributes];
++        [visibleItems addObject:[[IBPCompositionalVisibleItem alloc] initWithAttributes:attributes name:name]];
+     }
+-    if (orthogonalScrollingBehavior == IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPaging) {
+-        if (fabs(velocity.x) > 0.2) {
+-            translation.x = width / 2 * (translation.x < 0 ? -1 : 1);
+-        }
+-        contentOffset.x += width * round((proposedContentOffset.x + translation.x) / width);
+-        contentOffset.y += height * round((proposedContentOffset.y + translation.y) / height);
+-
+-        if (scrollDirection == UICollectionViewScrollDirectionVertical) {
+-            contentOffset.y += height * round(-translation.y / (height / 2)) + interGroupSpacing * round(-translation.y / (height / 2));
+-            return contentOffset;
+-        }
+-        if (scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-            contentOffset.x += width * round(-translation.x / (width / 2)) + interGroupSpacing * round(-translation.x / (width / 2));
+-            return contentOffset;
+-        }
++    if (visibleItems.count > 0) {
++        record.section.visibleItemsInvalidationHandler(visibleItems, self.collectionView.contentOffset, layoutEnvironment);
+     }
+-    if (orthogonalScrollingBehavior == IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPagingCentered) {
+-        if (fabs(velocity.x) > 0.2) {
+-            translation.x = width / 2 * (translation.x < 0 ? -1 : 1);
+-        }
+-        contentOffset.x += width * round((proposedContentOffset.x + translation.x) / width);
+-        contentOffset.y += height * round((proposedContentOffset.y + translation.y) / height);
++    record.displayedAttributes = displayed;
++    record.displayedBounds = bounds;
++    return [record displayedElementsForElements:elements];
++}
+ 
+-        if (scrollDirection == UICollectionViewScrollDirectionVertical) {
+-            contentOffset.y += height * round(-translation.y / (height / 2)) + interGroupSpacing * round(-translation.y / (height / 2)) - (containerSize.height - height) / 2;
+-            return contentOffset;
+-        }
+-        if (scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-            contentOffset.x += width * round(-translation.x / (width / 2)) + interGroupSpacing * round(-translation.x / (width / 2)) - (containerSize.width - width) / 2;
+-            return contentOffset;
+-        }
+-    }
++- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
++    IBPCompositionalSectionRecord *record = [self recordForIndexPath:indexPath];
++    if (!record.scrollsOrthogonally) return [record attributesForItem:indexPath.item];
+ 
+-    return [super targetContentOffsetForProposedContentOffset:proposedContentOffset withScrollingVelocity:velocity];
++    // The embedded scroll view shows this item; describe where its section puts it.
++    UICollectionView *scrollView = record.scroller.scrollView;
++    UICollectionViewLayoutAttributes *attributes = [[scrollView.collectionViewLayout layoutAttributesForItemAtIndexPath:indexPath] copy];
++    if (attributes) attributes.frame = CGRectOffset(attributes.frame, CGRectGetMinX(scrollView.frame), CGRectGetMinY(scrollView.frame));
++    return attributes;
+ }
+ 
+-- (BOOL)shouldInvalidateLayoutForBoundsChange:(CGRect)newBounds {
+-    if (!self.collectionView) {
+-        return NO;
+-    }
+-    if (self.hasPinnedSupplementaryItems) {
+-        return YES;
++- (UICollectionViewLayoutAttributes *)layoutAttributesForSupplementaryViewOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)indexPath {
++    IBPCompositionalSectionRecord *record = [self recordForIndexPath:indexPath];
++    for (UICollectionViewLayoutAttributes *attributes in [record supplementaryAttributesForItem:indexPath.item]) {
++        if ([attributes.representedElementKind isEqualToString:elementKind]) return attributes;
++    }
++    if (indexPath.item != 0) return nil;
++    UICollectionViewLayoutAttributes *attributes = [self boundaryAttributesOfKind:elementKind inRecord:record];
++    if (!attributes && indexPath.section == 0) attributes = [self boundaryAttributesOfKind:elementKind inRecord:globalRecord];
++    return attributes;
++}
++
++- (UICollectionViewLayoutAttributes *)boundaryAttributesOfKind:(NSString *)elementKind inRecord:(IBPCompositionalSectionRecord *)record {
++    for (NSUInteger i = 0; i < record.boundaryAttributes.count; i++) {
++        UICollectionViewLayoutAttributes *attributes = [record.boundaryAttributes objectAtIndex:i];
++        if (![attributes.representedElementKind isEqualToString:elementKind]) continue;
++        return [self displayedAttributes:attributes forBoundaryItem:[record.boundaryItems objectAtIndex:i] ofRecord:record];
+     }
++    return nil;
++}
+ 
+-    return !CGSizeEqualToSize(newBounds.size, self.collectionView.bounds.size);
++- (UICollectionViewLayoutAttributes *)layoutAttributesForDecorationViewOfKind:(NSString *)elementKind atIndexPath:(NSIndexPath *)indexPath {
++    if (indexPath.item != 0) return nil;
++    for (UICollectionViewLayoutAttributes *attributes in [self recordForIndexPath:indexPath].decorationAttributes) {
++        if ([attributes.representedElementKind isEqualToString:elementKind]) return attributes;
++    }
++    return nil;
+ }
+ 
+-- (CGSize)collectionViewContentSize {
+-    return contentFrame.size;
++- (IBPCompositionalSectionRecord *)recordForIndexPath:(NSIndexPath *)indexPath {
++    NSInteger section = indexPath.section;
++    return section >= 0 && section < (NSInteger)records.count ? [records objectAtIndex:section] : nil;
+ }
+ 
+-- (void)scrollViewDidChangeAdjustedContentInset:(UIScrollView *)scrollView API_AVAILABLE(ios(11.0), tvos(11.0)); {
+-    if (scrollView == self.collectionView) {
+-        if (self.scrollDirection == UICollectionViewScrollDirectionVertical) {
+-            CGPoint contentOffset = CGPointZero;
+-            contentOffset.y += -scrollView.adjustedContentInset.top;
+-            scrollView.contentOffset = contentOffset;
+-        }
+-        if (self.scrollDirection == UICollectionViewScrollDirectionHorizontal) {
+-            CGPoint contentOffset = CGPointZero;
+-            contentOffset.x += -scrollView.adjustedContentInset.left;
+-            scrollView.contentOffset = contentOffset;
+-        }
+-        scrollView.delegate = self.collectionViewDelegate;
++- (CGPoint)targetContentOffsetForProposedContentOffset:(CGPoint)proposedContentOffset withScrollingVelocity:(CGPoint)velocity {
++    IBPUICollectionLayoutSectionOrthogonalScrollingBehavior behavior = self.embeddedScrollingBehavior;
++    BOOL centered = behavior == IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPagingCentered;
++    BOOL paging = centered || behavior == IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorGroupPaging;
++    IBPCompositionalSectionRecord *record = records.lastObject;
++    if (!self.parent || record.groupCount == 0 ||
++        (!paging && behavior != IBPUICollectionLayoutSectionOrthogonalScrollingBehaviorContinuousGroupLeadingBoundary)) {
++        return [super targetContentOffsetForProposedContentOffset:proposedContentOffset withScrollingVelocity:velocity];
+     }
++
++    UICollectionView *collectionView = self.collectionView;
++    BOOL vertical = self.isVertical;
++    UIEdgeInsets insets = collectionView.contentInset;
++    CGPoint translation = [collectionView.panGestureRecognizer translationInView:collectionView.superview];
++    CGFloat proposed = vertical ? proposedContentOffset.y : proposedContentOffset.x;
++    CGFloat current = vertical ? collectionView.contentOffset.y : collectionView.contentOffset.x;
++    CGFloat dragged = vertical ? -translation.y : -translation.x;
++    CGFloat speed = vertical ? velocity.y : velocity.x;
++    CGFloat viewport = vertical ? CGRectGetHeight(collectionView.bounds) : CGRectGetWidth(collectionView.bounds);
++    // Group i rests at groupStart(i) - restingInset.
++    CGFloat restingInset = record.contentStart - record.start;
++    if (centered) restingInset = vertical ? insets.top + restingInset : insets.left + restingInset;
++    CGFloat minimum = vertical ? -insets.top : -insets.left;
++    CGFloat maximum = MAX(minimum, contentExtent - viewport + (vertical ? insets.bottom : insets.right));
++
++    NSInteger target;
++    if (paging) {
++        // One group per drag, counted from the group that was resting when it began.
++        NSInteger initial = [record indexOfGroupNearestTo:current - dragged + restingInset];
++        target = [record indexOfGroupNearestTo:current + restingInset];
++        if (fabs(speed) > 0.2) target = initial + (speed > 0 ? 1 : -1);
++        target = MAX(initial - 1, MIN(initial + 1, target));
++    } else {
++        // Whichever boundary comes next in the direction of the drag.
++        target = [record indexOfGroupNearestTo:proposed + restingInset];
++        CGFloat distance = [record startOfGroup:target] - restingInset - proposed;
++        if (dragged > 0 && distance < -0.5) target++;
++        if (dragged < 0 && distance > 0.5) target--;
++    }
++    target = MAX(0, MIN(record.groupCount - 1, target));
++    CGFloat offset = MAX(minimum, MIN(maximum, [record startOfGroup:target] - restingInset));
++    return vertical ? CGPointMake(proposedContentOffset.x, offset) : CGPointMake(offset, proposedContentOffset.y);
+ }
+ 
+-- (BOOL)respondsToSelector:(SEL)aSelector {
+-    return [self.collectionViewDelegate respondsToSelector:aSelector] || [UICollectionViewLayout instancesRespondToSelector:aSelector];
++/// Scrolling alone needs no new geometry: the collection view asks for the attributes
++/// in the new bounds, and pinning and the visible-items handler are applied there.
++- (BOOL)shouldInvalidateLayoutForBoundsChange:(CGRect)newBounds {
++    return self.collectionView && !CGSizeEqualToSize(newBounds.size, self.collectionView.bounds.size);
+ }
+ 
+-- (void)forwardInvocation:(NSInvocation *)anInvocation {
+-    [anInvocation invokeWithTarget:self.collectionViewDelegate];
++- (CGSize)collectionViewContentSize {
++    CGSize size = collectionContainer.contentSize;
++    return self.isVertical ? CGSizeMake(size.width, contentExtent) : CGSizeMake(contentExtent, size.height);
+ }
+ 
+ @end
+--- a/include/IBPNSCollectionLayoutDecorationItem.h
++++ b/include/IBPNSCollectionLayoutDecorationItem.h
+@@ -39,7 +39,6 @@
+ 
+ @property (nonatomic) NSInteger zIndex; // default is 0; all other section items will be automatically be promoted to zIndex=1
+ @property (nonatomic, readonly) NSString *elementKind;
+-@property (nonatomic) IBPNSDirectionalEdgeInsets contentInsets;
+ 
+ @end
+ 
+--- a/include/IBPNSCollectionLayoutEnvironment_Protocol.h
++++ b/include/IBPNSCollectionLayoutEnvironment_Protocol.h
+@@ -1,7 +1,4 @@
+ #import <UIKit/UIKit.h>
+-#import "../UIViewController+DDTraitCollection.h"
+-#import "../UIView+DDTraitCollection.h"
+-#import "../DDTraitCollection.h"
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
+@@ -10,7 +7,7 @@
+ @protocol IBPNSCollectionLayoutEnvironment<NSObject>
+ 
+ @property(nonatomic, readonly) id<IBPNSCollectionLayoutContainer> container;
+-@property(nonatomic, readonly) DDTraitCollection *traitCollection;
++@property(nonatomic, readonly) UITraitCollection *traitCollection;
+ 
+ @end
+ 
+--- a/include/IBPNSDirectionalEdgeInsets.h
++++ b/include/IBPNSDirectionalEdgeInsets.h
+@@ -11,3 +11,4 @@
+ 
+ UIKIT_EXTERN const IBPNSDirectionalEdgeInsets IBPNSDirectionalEdgeInsetsZero;
+ UIKIT_EXTERN NSString *IBPNSStringFromDirectionalEdgeInsets(IBPNSDirectionalEdgeInsets insets);
++UIKIT_EXTERN IBPNSDirectionalEdgeInsets IBPNSDirectionalEdgeInsetsFromString(NSString *string);

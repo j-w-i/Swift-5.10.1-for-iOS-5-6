@@ -39,11 +39,10 @@ material, recorded separately below:
   `DDTraitCollectionObserver.m`, `UIView+DDTraitCollection.h`,
   `UIView+DDTraitCollection.m`, `UIViewController+DDTraitCollection.h`,
   `UIViewController+DDTraitCollection.m`.
-- Consequence: `NSCollectionLayoutEnvironment.traitCollection` is a recorded
-  capability gap. The compiler-side availability gating keeps it unavailable for
-  a legacy iOS 5 target, and the runtime never calls a `traitCollection`
-  selector below iOS 8. `shims/` contains three reconstructed forward
-  declarations so that the MIT headers still compile without the omitted text.
+- Consequence: none at run time. `patches/0002` removes the imports of the omitted
+  headers and types `NSCollectionLayoutEnvironment.traitCollection` as
+  `UITraitCollection`, which UIKit (iOS 8+) or the UIKit backports runtime
+  provides.
 
 ## 3. Files authored for this toolchain (not upstream, not MIT/BSD)
 
@@ -51,12 +50,13 @@ These files are new work for the legacy-ios5 toolchain and are author-owned; no
 separate licence grant is asserted here. They contain no upstream or third-party
 text:
 
-- `shims/DDTraitCollection.h`, `shims/UIView+DDTraitCollection.h`,
-  `shims/UIViewController+DDTraitCollection.h` — reconstructed opaque
-  declarations that stand in for the omitted component (section 2).
 - `authored/IBPCompositionalLayoutProtocolExports.m` — emits the Objective-C
-  protocol identities the importer maps; the upstream sources never reference
-  the visible-item protocol in a conformance.
+  protocol identities the importer maps.
+- `authored/IBPCompositionalSectionRecord.{h,m}` — the computed geometry of one
+  section; `authored/IBPCompositionalVisibleItem.{h,m}` — the items passed to
+  `visibleItemsInvalidationHandler`; `authored/IBPDirectionalEdgeInsetsCoding.m` —
+  string, `NSValue` and `NSCoder` forms of `NSDirectionalEdgeInsets`.
+- `tests/` — behaviour tests and the UIKit stand-in they run on.
 - `generate-runtime-overlay.py`, `emit-runtime-mapping.py`,
   `../../build-compositional-layout.sh`,
   `../../test-compositional-layout.sh` — build, contract and test helpers.
