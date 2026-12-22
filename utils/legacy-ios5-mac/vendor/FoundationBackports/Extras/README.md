@@ -24,5 +24,5 @@ selectors.
 every FBP implementation with native Foundation on the host, runs a concurrent
 first-use test (also under ThreadSanitizer), compiles the Extras for
 `armv7-apple-ios5.0` when `DEVICE_SDK` / `DEVICE_CLANG` are set, and cross-checks
-the `LEGACY_IOS5` overlay branches. Outputs default to
-`/Users/jwalr/legacy-fresh-proof/build-root/foundation-work/foundation-extras-<stamp>`.
+the `LEGACY_IOS5` overlay branches. Without OUT, set `FOUNDATION_WORK` or
+`LEGACY_BUILD_ROOT`; the output directory is then `foundation-extras-<stamp>` below it.

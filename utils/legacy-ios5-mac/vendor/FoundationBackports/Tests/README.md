@@ -45,29 +45,41 @@ is linked. Secure decoding uses guarded iOS 6 APIs and type-checked iOS 5 fallba
   like native. A bounded 14-by-14 differential matrix covers escaped variants,
   case, empty/numeric ports and absent/empty query and fragment; this is not proof
   of every possible URL equality edge.
-* Component ranges, percentEncodedQueryItems, URL encoding-invalid-character
-  options and newer host/IDNA APIs are **not implemented** and must stay gated.
-  Unicode host IDNA uses NSURL only if that runtime supports it; on iOS 5 callers
-  should supply ASCII/punycode host names. This is not full current URL parity.
-* ISO8601DateFormatter: native NSUInteger bits; iOS 10 internet/full date/full
-  time and dash/colon/space/basic layouts, iOS 11 millisecond fraction formatting,
-  UTC/numeric offsets. NSDateFormatter is cached and synchronized; mutation
-  invalidates the cache. On iOS 10, fractional-second options use the fallback
-  engine because the native formatter silently ignores that bit; native fraction
-  backing is guarded by iOS 11 availability. Week dates explicitly throw and
-  must remain unavailable.
-  Arbitrary partial layouts and every native parser permissiveness edge are not
-  qualified; do not claim the entire ISO option space is parity-complete. Both
-  numeric offset spellings (+0000/+00:00), short hour offsets, lowercase z,
-  whitespace, UTC/GMT, and trailing suffixes such as `Zjunk` are accepted like
-  native. Sixteen asserted timezone-prefix differentials include native fallback
-  interpretation of out-of-range hour/minute prefixes.
-  Host ICU success does not prove behavior on iOS5's older ICU; no device result
-  is available.
+* Component ranges (iOS 9) and percentEncodedQueryItems (iOS 11) are implemented by the
+  classes. Swift sees them only if the importer allows those members.
+  Setters escape as CFURLComponents does: ':' in a user, password, host or first path
+  segment, and brackets except around an IP literal. A password without a user reads as
+  an empty user and is kept in `string`.
+* A Unicode host appears in `string` as punycode (NFKC, lowercase, RFC 3492), because
+  iOS 5's NSURL rejects the Unicode form. This is not full UTS #46: there are no bidi or
+  joiner checks and no ignored characters. A host that is not a DNS name stays escaped.
+* URL encoding-invalid-character options and encodedHost are **not implemented**.
+* ISO8601DateFormatter: every option combination, for formatting and parsing, including
+  week dates, ordinal dates and partial layouts. It uses its own proleptic Gregorian
+  arithmetic and no ICU, so results do not depend on the OS version. Parsing follows
+  CFDateFormatter: a prefix is enough, day overflow within a month is normalized, 24:00
+  is accepted, omitted components come from 2000-01-01. On iOS 10, fractional-second
+  options use the fallback because the native formatter ignores that bit.
+  Known differences from corelibs: a layout with a single option bit prints that field
+  (corelibs prints nothing), and malformed input that ICU guesses at is rejected or read
+  plainly (the cases are listed in `linux/compare.py`).
 * NSTimer: iOS 10 block scheduled/unscheduled factories and fire-date initializer.
   Existing NSTimer scheduling/invalidation owns target lifetime. UserInfo is nil.
 
+## Tests without Apple Foundation
+
+`run-linux-tests.sh OBJC_COMPILER OUT [SWIFTC]` runs `CoreBehavior.m` (fixed expectations),
+the hash table model test and, when a Linux Swift toolchain is given, `linux/compare.py`:
+generated URLs, setter calls, dates and date strings answered by both the backport and
+swift-corelibs-foundation, which shares CFURLComponents and CFDateFormatter with Apple's
+CoreFoundation. It is not current Apple Foundation; deliberate differences are listed at
+the top of `compare.py`. None of this is a device or simulator result.
+
 ## Reproduce host differential test
+
+The macOS results below were recorded before the URL and ISO implementations were
+rewritten; they have to be run again.
+
 
 From repository root (all outputs remain under the designated build root):
 

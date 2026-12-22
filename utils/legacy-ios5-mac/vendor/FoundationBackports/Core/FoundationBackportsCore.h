@@ -31,7 +31,18 @@
 @property(nonatomic, copy) NSString *percentEncodedQuery;
 @property(nonatomic, copy) NSString *percentEncodedFragment;
 @property(nonatomic, copy) NSArray *queryItems;
+// iOS 11. Items keep their percent-encoding; invalid encoding, or '&' or '=' in a name, raises.
+@property(nonatomic, copy) NSArray *percentEncodedQueryItems;
 @property(readonly, copy) NSString *string;
+// iOS 9. Ranges in `string`; {NSNotFound, 0} for an absent component or when `string` is nil.
+@property(readonly) NSRange rangeOfScheme;
+@property(readonly) NSRange rangeOfUser;
+@property(readonly) NSRange rangeOfPassword;
+@property(readonly) NSRange rangeOfHost;
+@property(readonly) NSRange rangeOfPort;
+@property(readonly) NSRange rangeOfPath;
+@property(readonly) NSRange rangeOfQuery;
+@property(readonly) NSRange rangeOfFragment;
 @property(readonly, copy) NSURL *URL;
 - (NSURL *)URLRelativeToURL:(NSURL *)baseURL;
 @end

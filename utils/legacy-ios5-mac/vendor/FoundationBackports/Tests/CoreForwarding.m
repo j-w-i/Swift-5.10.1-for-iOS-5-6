@@ -22,6 +22,10 @@ int main(void) { @autoreleasepool {
  for(NSNumber *resolve in @[@NO,@YES]) { FBPURLComponents *u=[FBPURLComponents componentsWithURL:relative resolvingAgainstBaseURL:resolve.boolValue]; NSURLComponents *n=[NSURLComponents componentsWithURL:relative resolvingAgainstBaseURL:resolve.boolValue]; Check([u isKindOfClass:[FBPURLComponents class]],@"URL factory FBP identity"); Check(Equal(u.string,n.string)&&Equal(u.URL,n.URL)&&Equal([u URLRelativeToURL:base],[n URLRelativeToURL:base]),@"native URL/base initializer semantics"); }
  FBPURLComponents *emptyPort=[FBPURLComponents componentsWithString:@"https://host:/a"],*absentPort=[FBPURLComponents componentsWithString:@"https://host/a"];
  Check([emptyPort isEqual:absentPort]&&emptyPort.hash==absentPort.hash,@"native-backed equality empty port");
+ for(NSString *s in @[@"https://u:p@host:80/a?q#f",@"https://host:/a?q",@"mailto:a@b"]) {
+  FBPURLComponents *u=[FBPURLComponents componentsWithString:s]; NSURLComponents *n=[NSURLComponents componentsWithString:s];
+  Check(NSEqualRanges(u.rangeOfScheme,n.rangeOfScheme)&&NSEqualRanges(u.rangeOfUser,n.rangeOfUser)&&NSEqualRanges(u.rangeOfPassword,n.rangeOfPassword)&&NSEqualRanges(u.rangeOfHost,n.rangeOfHost)&&NSEqualRanges(u.rangeOfPort,n.rangeOfPort)&&NSEqualRanges(u.rangeOfPath,n.rangeOfPath)&&NSEqualRanges(u.rangeOfQuery,n.rangeOfQuery)&&NSEqualRanges(u.rangeOfFragment,n.rangeOfFragment),[NSString stringWithFormat:@"native-backed ranges %@",s]);
+ }
  for(NSString *scheme in @[@"https",@"x+1",@"",@"https:",@"https://host",@"x?y",@"1x"]) { BOOL bt=NO,nt=NO; @try { url.scheme=scheme; } @catch(NSException *e) { bt=YES; } @try { native.scheme=scheme; } @catch(NSException *e) { nt=YES; } Check(bt==nt,@"native-backed scheme validation"); }
  NSISO8601DateFormatter *ni=[NSISO8601DateFormatter new]; NSDate *date=[NSDate dateWithTimeIntervalSince1970:1709251199.125];
  for(NSNumber *o in @[@(FBPISOInternetDateTime),@(FBPISOInternetDateTime|FBPISOFraction),@(FBPISOFullDate),@(FBPISOFullTime)]) {
