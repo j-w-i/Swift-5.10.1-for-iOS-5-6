@@ -4,6 +4,7 @@
 # iOS 6 noninterference is covered by test/ClangImporter/legacy_ios5_foundation.swift;
 # do not confuse a mismatched SDK's native Swift overlay load failure with gating.
 set -euo pipefail
+NM=${NM:-/usr/bin/nm}   # any nm that reads Mach-O, e.g. llvm-nm on Linux
 TC=${1:?toolchain}; SDK=${2:?SDK}; OUT=${3:?new output directory}
 [[ "$TC" = /* && "$SDK" = /* && "$OUT" = /* ]] || { echo 'Use absolute paths.' >&2; exit 64; }
 [ ! -e "$OUT" ] || { echo "Refusing to overwrite $OUT" >&2; exit 1; }
@@ -109,7 +110,7 @@ for name in protocolClasses background resumeData guardedPriority; do
   fi
 done
 # The runtime is fat; name the armv7 slice so the audit reads the legacy implementation.
-/usr/bin/nm -arch armv7 -gU "$RUNTIME" > "$OUT/runtime-symbols.txt" 2> "$OUT/nm.log"
+"$NM" -arch armv7 -gU "$RUNTIME" > "$OUT/runtime-symbols.txt" 2> "$OUT/nm.log"
 /usr/bin/python3 - "$OUT" <<'PY'
 from pathlib import Path
 import re

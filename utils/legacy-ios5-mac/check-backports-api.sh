@@ -3,6 +3,7 @@
 # deployment target, real version gating, and native behaviour for iOS 6+ targets.
 # Usage: check-backports-api.sh TOOLCHAIN SDK NEW_OUTPUT
 set -euo pipefail
+NM=${NM:-/usr/bin/nm}   # any nm that reads Mach-O, e.g. llvm-nm on Linux
 TC=${1:?toolchain}; SDK=${2:?SDK}; OUT=${3:?new output directory}
 [[ "$TC" = /* && "$SDK" = /* && "$OUT" = /* ]] || { echo 'Use absolute paths.' >&2; exit 64; }
 [ ! -e "$OUT" ] || { echo "Refusing to overwrite $OUT" >&2; exit 1; }
@@ -145,7 +146,7 @@ for target in 5.0 6.0 7.0 8.0 9.0 10.0; do
   "$TC/usr/bin/swiftc" "${COMMON[@]}" -target armv7-apple-ios$target -parse-as-library -emit-object \
     -o "$OUT/CollectionGate-$target.o" "$OUT/CollectionGate.swift" >> "$OUT/ios$target/build.log" 2>&1 \
     || { echo "FAIL: collection client does not compile at iOS $target" >&2; exit 1; }
-  REFS=$(/usr/bin/nm -arch armv7 -u "$OUT/CollectionGate-$target.o" 2>/dev/null | /usr/bin/grep -E 'Collection(View|ElementKind)' || true)
+  REFS=$("$NM" -arch armv7 -u "$OUT/CollectionGate-$target.o" 2>/dev/null | /usr/bin/grep -E 'Collection(View|ElementKind)' || true)
   if [ "$target" = 5.0 ]; then
     echo "$REFS" | /usr/bin/grep -q '_OBJC_CLASS_\$_PSTCollectionView' || { echo 'FAIL: iOS 5 must bind UICollectionView to the PST backport' >&2; exit 1; }
     echo "$REFS" | /usr/bin/grep -q '_OBJC_CLASS_\$_UICollectionView$' && { echo 'FAIL: iOS 5 must not reference Apple UICollectionView' >&2; exit 1; }
@@ -282,7 +283,7 @@ for slice in armv7-apple-ios5.0 armv7s-apple-ios7.0 arm64-apple-ios7.0; do
     >> "$OUT/cdecl/build.log" 2>&1 \
     || { echo "FAIL: @_cdecl and imported declaration of one C symbol (whole module, $slice)" >&2; exit 1; }
   # Exactly one definition of each symbol.
-  [ "$(nm "$OUT/cdecl/wmo-$slice.o" | grep -c ' T _LegacyFlagEnabled$')" = 1 ] \
+  [ "$("$NM" "$OUT/cdecl/wmo-$slice.o" | grep -c ' T _LegacyFlagEnabled$')" = 1 ] \
     || { echo "FAIL: LegacyFlagEnabled must be defined once ($slice)" >&2; exit 1; }
 done
 echo 'PASS: legacy deprecated APIs, iOS 6 text enums and @_cdecl/imported C symbols'
@@ -313,7 +314,7 @@ for slice in armv7-apple-ios5.0 armv7s-apple-ios7.0 arm64-apple-ios7.0; do
   fi
   # The conversions are the overlay's, not open-coded.
   # (Saved first: under pipefail, grep -q closing the pipe early can fail nm with SIGPIPE.)
-  nm "$OUT/dispatch-bridging/$slice.o" > "$OUT/dispatch-bridging/$slice.nm"
+  "$NM" "$OUT/dispatch-bridging/$slice.o" > "$OUT/dispatch-bridging/$slice.nm"
   grep -q 'convertRawTo.*Queue' "$OUT/dispatch-bridging/$slice.nm" \
     || { echo "FAIL: bridging must call the overlay's conversion functions ($slice)" >&2; exit 1; }
 done

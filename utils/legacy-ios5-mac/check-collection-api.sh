@@ -3,6 +3,7 @@
 # No bridging header, PST import, package, collection include path or archive flag.
 # Usage: check-collection-api.sh TOOLCHAIN SDK NEW_OUTPUT
 set -euo pipefail
+NM=${NM:-/usr/bin/nm}   # any nm that reads Mach-O, e.g. llvm-nm on Linux
 TC=${1:?toolchain}; SDK=${2:?SDK}; OUT=${3:?new output directory}
 [[ "$TC" = /* && "$SDK" = /* && "$OUT" = /* ]] || { echo 'Use absolute paths.' >&2; exit 64; }
 [ ! -e "$OUT" ] || { echo "Refusing to overwrite $OUT" >&2; exit 1; }
@@ -70,7 +71,7 @@ for MIN in 5.0 6.0; do
   "$TC/usr/bin/swiftc" "${COMMON[@]}" -target "armv7-apple-ios$MIN" -parse-as-library \
     -I "$OUT/ios$MIN" -emit-object "$OUT/Consumer.swift" -o "$OUT/ios$MIN/Consumer.o" \
     >> "$OUT/ios$MIN/build.log" 2>&1
-  /usr/bin/nm -u "$OUT/ios$MIN/CollectionClient.o" > "$OUT/ios$MIN/references.txt"
+  "$NM" -u "$OUT/ios$MIN/CollectionClient.o" > "$OUT/ios$MIN/references.txt"
 done
 cat > "$OUT/main.swift" <<'SWIFT'
 import CollectionClient
@@ -89,10 +90,10 @@ SWIFT
   -lobjc -lSystem -Wl,-rpath,@executable_path/Frameworks -o "$OUT/ios5.0/App" \
   >> "$OUT/ios5.0/build.log" 2>&1
 /usr/bin/otool -L "$OUT/ios5.0/App" > "$OUT/ios5.0/dependencies.txt"
-/usr/bin/python3 - "$OUT" "$RES/iphoneos/libswiftUIKit.dylib" <<'PY'
+/usr/bin/python3 - "$OUT" "$RES/iphoneos/libswiftUIKit.dylib" "$NM" <<'PY'
 from pathlib import Path
 import subprocess, sys
-out, runtime = Path(sys.argv[1]), Path(sys.argv[2])
+out, runtime, nm = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 legacy = (out / 'ios5.0/references.txt').read_text()
 native = (out / 'ios6.0/references.txt').read_text()
 for name in ('PSTCollectionView', 'PSTCollectionViewCell', 'PSTCollectionViewController', 'PSTCollectionViewFlowLayout'):
@@ -104,7 +105,7 @@ if '_OBJC_CLASS_$_UICollectionView' not in native:
     raise SystemExit('iOS6 did not use native UIKit')
 # The runtime is fat (armv7 + armv7s + arm64); nm with no -arch defaults to the host slice,
 # so the armv7 slice must be named explicitly to audit the legacy collection support.
-symbols = subprocess.check_output(['/usr/bin/nm', '-arch', 'armv7', '-gU', str(runtime)], text=True)
+symbols = subprocess.check_output([nm, '-arch', 'armv7', '-gU', str(runtime)], text=True)
 for name in ('PSTCollectionView', 'PSTCollectionViewCell', 'PSTCollectionReusableView',
              'PSTCollectionViewLayout', 'PSTCollectionViewFlowLayout',
              'PSTCollectionViewLayoutAttributes', 'PSTCollectionViewController',
