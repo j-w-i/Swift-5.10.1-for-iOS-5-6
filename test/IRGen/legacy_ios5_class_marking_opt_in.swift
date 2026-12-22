@@ -3,8 +3,11 @@
 // RUN: %swift -target armv7-apple-ios7.0 -parse-stdlib -parse-as-library -module-name LegacyClasses -emit-ir -enable-legacy-ios5-class-marking %s -o %t.legacy
 // RUN: %FileCheck %s --check-prefix=LEGACY < %t.legacy
 // RUN: %swift -target armv7-apple-ios7.0 -parse-stdlib -parse-as-library -module-name LegacyClasses -emit-ir -enable-legacy-ios5-runtime %s -o %t.runtime
+// The module's name in the IR is its output path.
+// RUN: sed -i.bak -e '/^; ModuleID/d' -e '/^source_filename/d' %t.stock %t.legacy %t.runtime
 // RUN: diff %t.legacy %t.runtime
 // RUN: %swift -target armv7-apple-ios7.0 -parse-stdlib -parse-as-library -module-name LegacyClasses -emit-ir -enable-legacy-ios5-class-marking -disable-legacy-ios5-class-marking %s -o %t.disabled
+// RUN: sed -i.bak -e '/^; ModuleID/d' -e '/^source_filename/d' %t.disabled
 // RUN: diff %t.stock %t.disabled
 // REQUIRES: CPU=armv7 || CPU=arm64 || CPU=x86_64
 // REQUIRES: objc_interop

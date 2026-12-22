@@ -29,7 +29,7 @@ framework module UIKit { umbrella header "UIKit.h" export * }
 #define AV(v) __attribute__((availability(ios,introduced=v)))
 __attribute__((objc_root_class)) @interface SDKObject @end
 AV(7.0) @interface NSTextContainer : SDKObject
-@property (nonatomic) SDKObject * _Nonnull size AV(7.0);
-@property (nonatomic) SDKObject * _Nonnull lineFragmentPadding;
-@property (nonatomic, assign) SDKObject * _Nonnull layoutManager;
+@property (nonatomic, readonly) SDKObject * _Nonnull size AV(7.0);
+@property (nonatomic, readonly) SDKObject * _Nonnull lineFragmentPadding;
+@property (nonatomic, readonly) SDKObject * _Nonnull layoutManager;
 @end

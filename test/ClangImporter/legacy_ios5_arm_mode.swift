@@ -9,9 +9,9 @@
 // RUN: %llvm-nm -m --defined-only %t/legacy.o | %FileCheck %s --check-prefix=ARM
 // RUN: %swift %s -emit-assembly -parse-stdlib -disable-legacy-type-info -sdk "" -target armv7-apple-ios5.0 -enable-legacy-ios5-runtime -o - | %FileCheck %s --check-prefix=ARM-ASM
 //
-// Native iOS 6 and non-legacy iOS 5 retain their original Thumb default.
-// RUN: %swift %s -emit-object -parse-stdlib -disable-legacy-type-info -sdk "" -target armv7-apple-ios6.0 -enable-legacy-ios5-runtime -o %t/native.o
-// RUN: %llvm-nm -m --defined-only %t/native.o | %FileCheck %s --check-prefix=THUMB
+// The opt-in covers every armv7 legacy target, iOS 6 included; without it the Thumb default stays.
+// RUN: %swift %s -emit-object -parse-stdlib -disable-legacy-type-info -sdk "" -target armv7-apple-ios6.0 -enable-legacy-ios5-runtime -o %t/legacy6.o
+// RUN: %llvm-nm -m --defined-only %t/legacy6.o | %FileCheck %s --check-prefix=ARM
 // RUN: %swift %s -emit-object -parse-stdlib -disable-legacy-type-info -sdk "" -target armv7-apple-ios5.0 -o %t/disabled.o
 // RUN: %llvm-nm -m --defined-only %t/disabled.o | %FileCheck %s --check-prefix=THUMB
 //

@@ -132,6 +132,7 @@ for index, (owner, selector, supported) in enumerate(entries):
 for index, (owner, selector, supported) in enumerate(entries):
     check('native%d' % index, call(index), target='arm64-apple-ios13.0', legacy=False)
 source = 'import Foundation\nfunc f(_ x: Foundation.NSURLComponents) {}\n'
+# The opt-in serves device targets from iOS 5 to 10; opting out and simulators keep the SDK's availability.
 for label, target, legacy, extra in (
     ('ios51', 'armv7-apple-ios5.1', True, ()),
     ('ios6', 'armv7-apple-ios6.0', True, ()),
@@ -139,12 +140,12 @@ for label, target, legacy, extra in (
     ('clang6', 'armv7-apple-ios5.0', True, ('-clang-target', 'armv7-apple-ios6.0')),
     ('simulator', 'armv7-apple-ios5.0', True, ('-clang-target', 'i386-apple-ios5.0-simulator')),
 ):
-    check(label, source, target=target, legacy=legacy, extra=extra, error=None if label == 'ios51' else 'only available')
+    check(label, source, target=target, legacy=legacy, extra=extra, error='only available' if label in ('disabled', 'simulator') else None)
 check('unrelated', source.replace('Foundation', 'Unrelated'), error='only available')
 iso_source = 'import Foundation\nfunc f(_ x: Foundation.NSISO8601DateFormatter) {}\n'
-check('swift7_clang5', iso_source, target='armv7-apple-ios7.0', extra=('-clang-target', 'armv7-apple-ios5.0'), error='only available')
-check('swift5_clang7', iso_source, extra=('-clang-target', 'armv7-apple-ios7.0'), error='only available')
-check('clang_arm64', iso_source, extra=('-clang-target', 'arm64-apple-ios7.0'), error='only available')
+check('swift7_clang5', iso_source, target='armv7-apple-ios7.0', extra=('-clang-target', 'armv7-apple-ios5.0'))
+check('swift5_clang7', iso_source, extra=('-clang-target', 'armv7-apple-ios7.0'))
+check('clang_arm64', iso_source, extra=('-clang-target', 'arm64-apple-ios7.0'))
 check('propertyAllowed', 'import Foundation\nfunc f(_ x: Foundation.NSURLComponents) -> Foundation.SDKObject { x.probeHost }\n')
 check('propertyDenied', 'import Foundation\nfunc f(_ x: Foundation.NSURLComponents) -> Foundation.SDKObject { x.probeUnsupported }\n', error='not implemented by the legacy iOS 5 Foundation runtime')
 for name in constants:

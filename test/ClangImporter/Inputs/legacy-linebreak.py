@@ -29,8 +29,10 @@ def enum(name, prefix, availability=''):
     if name == 'UILineBreakMode':
         names = ('WordWrap', 'CharacterWrap', 'Clip',
                  'HeadTruncation', 'TailTruncation', 'MiddleTruncation')
-    return ('typedef enum %s : NSInteger %s %s;\nenum %s : NSInteger {\n' %
-            (name, name, availability, name) +
+    # As CF_ENUM expands: the attribute is what makes the importer treat it as a Swift enum.
+    extensible = '__attribute__((enum_extensibility(open)))'
+    return ('typedef enum %s %s : NSInteger %s %s;\nenum %s %s : NSInteger {\n' %
+            (extensible, name, name, availability, extensible, name) +
             ',\n'.join('  %s%s = %d' % (prefix, case, i)
                        for i, case in enumerate(names)) + '\n};\n')
 
@@ -93,7 +95,7 @@ func draw(_ text: NSString, _ label: UILabel, _ font: UIFont, _ size: CGSize) {
 }
 '''
 check('armv7', client)
-check('armv7s', client, target='armv7s-apple-ios5.1')
+check('armv7s', client, extra=('-clang-target', 'armv7s-apple-ios7.0'))
 # Canonicalizing old method parameter types must not corrupt the genuine legacy
 # enum declaration, its cases, or its own typed identity.
 check('legacy-enum-identity', '''import UIKit
@@ -102,13 +104,13 @@ func originalCases() -> [UILineBreakMode] {
   [.wordWrap, .characterWrap, .clip, .headTruncation, .tailTruncation, .middleTruncation]
 }
 ''')
-# Native target / opt-out retain two genuinely distinct imported enum types.
-check('native6', client, target='armv7-apple-ios6.0', success=False,
+# The opt-in serves every legacy device target; opting out retains two genuinely distinct imported enum types.
+check('legacy6', client, target='armv7-apple-ios6.0')
+check('native6', client, target='armv7-apple-ios6.0', legacy_mode=False, success=False,
       errors=('UILineBreakMode', 'NSLineBreakMode'))
 check('optout', client, legacy_mode=False, success=False,
       errors=('UILineBreakMode',))
-check('clang6', client, success=False, errors=('UILineBreakMode',),
-      extra=('-clang-target', 'armv7-apple-ios6.0'))
+check('clang6', client, extra=('-clang-target', 'armv7-apple-ios6.0'))
 # Referenced declaration ownership, not the category owner, decides the mapping.
 check('lookalike', '''import Lookalike
 func identity(_ value: UILineBreakMode) -> UILineBreakMode { value }

@@ -80,13 +80,26 @@ direct_error = "'gestureRecognizerShouldBegin' is only available in iOS 6.0 or n
 results = []
 
 
+# With the opt-in, @available does not count inside the Swift module: that runtime is embedded, so its declarations
+# are always available. Checks that rely on it use this stand-in as a separate module instead.
+stdlib_source, separator, rest = preamble.partition('import UIKit\n')
+imports = 'import Swift\n' + separator + rest
+(root / 'stdlib').mkdir(exist_ok=True)
+(root / 'stdlib.swift').write_text(stdlib_source)
+subprocess.run(compiler + [str(root / 'stdlib.swift'), '-emit-module', '-parse-stdlib', '-parse-as-library', '-module-name', 'Swift',
+                           '-target', 'armv7-apple-ios5.0', '-enable-legacy-ios5-runtime', '-resource-dir', str(root / 'resource'),
+                           '-o', str(root / 'stdlib/Swift.swiftmodule')], check=True)
+
+
 def check(label, source, target='armv7-apple-ios5.0', legacy=True, error=None,
-          extra=(), sil_checks=()):
+          extra=(), sil_checks=(), separate=False):
     path = root / (label + '.swift')
-    path.write_text(preamble + source)
-    args = compiler + [str(path), '-parse-stdlib', '-module-name', 'Swift',
+    path.write_text((imports if separate else preamble) + source)
+    args = compiler + [str(path), '-parse-stdlib', '-module-name', 'Client' if separate else 'Swift',
                        '-sdk', str(root / 'sdk'), '-resource-dir', str(root / 'resource'),
                        '-target', target, '-module-cache-path', str(root / 'cache')]
+    if separate:
+        args += ['-I', str(root / 'stdlib')]
     if legacy:
         args += ['-enable-legacy-ios5-runtime']
     output = root / (label + '.sil')
@@ -130,20 +143,20 @@ check('optional_dispatch5', dispatch, sil_checks=optional_dispatch)
 check('required', 'class Required : UIView, RequiredGestureRecognizerDelegate {}\n',
       error=required_error)
 check('direct5', direct, error=direct_error)
-check('direct_guarded5', '@available(iOS 6.0, *)\n' + direct)
+check('direct_guarded5', '@available(iOS 6.0, *)\n' + direct, separate=True)
 check('same_class', 'extension UIView : UIGestureRecognizerDelegate {}\n',
       error=protocol_error)
 check('explicit_swift', '''class Explicit : SDKObject, UIGestureRecognizerDelegate {
   @available(iOS 6.0, *)
   @objc func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool { Bool() }
 }
-''', error=protocol_error)
+''', separate=True, error=protocol_error)
 check('inherited_swift', '''class SwiftBase : SDKObject {
   @available(iOS 6.0, *)
   @objc func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool { Bool() }
 }
 class SwiftSubclass : SwiftBase, UIGestureRecognizerDelegate {}
-''', error=protocol_error)
+''', separate=True, error=protocol_error)
 check('available_swift', '''class Explicit : SDKObject, UIGestureRecognizerDelegate {
   @objc func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool { Bool() }
 }

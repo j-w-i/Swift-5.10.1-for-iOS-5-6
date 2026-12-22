@@ -7,7 +7,7 @@
 #   SDK            theos iPhoneOS15.6.sdk (the nearest public SDK to Xcode 13.4.1's 15.5)
 #   SWIFT51_SOURCE a swift-5.1.5-RELEASE checkout (the overlay shims and the ObjectiveC/CoreFoundation overlays)
 #   OUT            new absolute directory
-#   ARCH           armv7 (default, iOS 5.0) or arm64 (iOS 7.0)
+#   ARCH           armv7 (default, iOS 5.0), armv7s or arm64 (iOS 7.0)
 #   STDLIB_FROM    (environment) an earlier OUT for the same compiler and ARCH: reuse its standard library
 #                  modules, for quick checks of overlay changes
 #
@@ -22,11 +22,28 @@ HERE=$(cd "$(dirname "$0")" && pwd -P); REPO=$(cd "$HERE/../.." && pwd -P); AR=$
 PY=${PYTHON:-python3}
 case "$ARCH" in
   armv7) MIN=5.0; PTR=4; LEGACY=(-enable-legacy-ios5-runtime -enable-legacy-ios5-class-marking -D LEGACY_IOS5) ;;
+  armv7s) MIN=7.0; PTR=4; LEGACY=() ;;
   arm64) MIN=7.0; PTR=8; LEGACY=() ;;
   *) echo "Unsupported architecture: $ARCH" >&2; exit 64 ;;
 esac
 RES="$OUT/resource"; GEN="$OUT/generated"
 mkdir -p "$RES/iphoneos" "$GEN" "$OUT/logs"
+# The 5.1.5 fork that build-all.sh uses lets the Dispatch overlay take its C declarations from CDispatch, and
+# treats dispatch data as a C handle where dispatch objects are (iOS 5). Make the same change to a copy of upstream.
+mkdir -p "$OUT/swift515/stdlib/public"
+cp -R "$SWIFT51/utils" "$OUT/swift515/"; cp -R "$SWIFT51/stdlib/public/SwiftShims" "$SWIFT51/stdlib/public/Darwin" "$OUT/swift515/stdlib/public/"
+SWIFT51="$OUT/swift515"
+"$PY" - "$SWIFT51/stdlib/public/SwiftShims/DispatchOverlayShims.h" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1]); text = path.read_text()
+include = '#include <dispatch/dispatch.h>\n'
+typedef = '#ifdef __OBJC__\ntypedef id __swift_shims_dispatch_data_t;'
+if 'SWIFT_LEGACY_IOS5_CDISPATCH' not in text:
+    assert text.count(include) == 1 and text.count(typedef) == 1
+    text = text.replace(include, '#if SWIFT_LEGACY_IOS5_CDISPATCH\n#include <cdispatch/dispatch.h>\n#else\n' + include + '#endif\n')
+    text = text.replace(typedef, typedef.replace('#ifdef __OBJC__', '#if defined(__OBJC__) && OS_OBJECT_USE_OBJC'))
+    path.write_text(text)
+PY
 cp -R "$REPO/stdlib/public/SwiftShims/swift/shims" "$RES/shims"
 mkdir -p "$RES/apinotes"; cp "$REPO/apinotes/"*.apinotes "$RES/apinotes/"
 cp -RL "$("$CLANG" -print-resource-dir)" "$RES/clang"

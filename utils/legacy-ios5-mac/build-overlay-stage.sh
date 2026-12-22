@@ -105,7 +105,7 @@ build_one() {
     ${EXTRA[@]+"${EXTRA[@]}"} ${CC_FLAGS[@]+"${CC_FLAGS[@]}"} @"$SOURCES_FILE" \
     > "$STAGE/logs/${NAME}.log" 2>&1 || { tail -40 "$STAGE/logs/${NAME}.log" >&2; echo "overlay build failed: $NAME ($ARCH); full log: $STAGE/logs/${NAME}.log" >&2; exit 1; }
   # Only a warning, but always a bug: an overlay initializer that resolves to itself instead of the SDK's.
-  if grep -E 'infinite recursion|call itself' "$STAGE/logs/${NAME}.log" >&2; then
+  if grep -aE 'infinite recursion|call itself' "$STAGE/logs/${NAME}.log" >&2; then
     echo "overlay $NAME ($ARCH) has a function that only calls itself" >&2; exit 1
   fi
 }

@@ -33,20 +33,25 @@ for name in ("Section", "Item", "GroupCustomItem", "Dimension", "Size", "Spacing
 for name, parent in (("Group", "Item"), ("SupplementaryItem", "Item"), ("BoundarySupplementaryItem", "SupplementaryItem"), ("DecorationItem", "Item")):
     classes["NSCollectionLayout" + name] = (13, "UICollectionViewCompositionalLayout.h", "NSCollectionLayout" + parent)
 
+# Not lowered: the overlay provides the anchor surface, and the runtime has no UILayoutGuide class.
+native_only = {"NSLayoutAnchor", "NSLayoutXAxisAnchor", "NSLayoutYAxisAnchor", "NSLayoutDimension", "UILayoutGuide"}
+def lowered(name):
+    return name not in native_only
+
 allowed = {
     "UIView": {
         "intrinsicContentSize": 6, "invalidateIntrinsicContentSize": 6,
         "contentHuggingPriorityForAxis": 6, "setContentHuggingPriority": 6,
         "contentCompressionResistancePriorityForAxis": 6, "setContentCompressionResistancePriority": 6,
         "layoutMargins": 8, "setLayoutMargins": 8, "layoutMarginsDidChange": 8,
-        "addLayoutGuide": 9, "layoutMarginsGuide": 9,
+        "addLayoutGuide": 9, "layoutMarginsGuide": 9, "systemLayoutSizeFittingSize": 6,
         **{name + "Anchor": 9 for name in ("leading", "trailing", "top", "bottom", "left", "right", "width", "height", "centerX", "centerY")},
     },
     "UIScrollView": {"refreshControl": 10, "setRefreshControl": 10},
     "UITableViewController": {"refreshControl": 6, "setRefreshControl": 6},
 }
 denied = {
-    "UIView": {"systemLayoutSizeFittingSize": 6, "setNeedsUpdateConstraints": 6, "readableContentGuide": 9,
+    "UIView": {"setNeedsUpdateConstraints": 6, "readableContentGuide": 9,
                "baselineAnchor": 9, "firstBaselineAnchor": 9, "lastBaselineAnchor": 9,
                "addConstraint": 6, "constraints": 6},
     "UIScrollView": {"contentLayoutGuide": 11, "frameLayoutGuide": 11},
@@ -139,12 +144,12 @@ def calls(entries):
 
 for version, legacy in ((5, True), (5, False), (6, True), (7, True), (8, True), (9, True), (13, False)):
     label = "target%d_%s" % (version, "legacy" if legacy else "native")
-    enabled = legacy and version == 5
-    available = [name for name, (intro, _, _) in classes.items() if enabled or intro <= version]
+    enabled = legacy and version <= 10
+    available = [name for name, (intro, _, _) in classes.items() if (enabled and lowered(name)) or intro <= version]
     if available:
         check(label + "_types", refs(available), version, legacy)
         check(label + "_baseline_members", calls([(name, "familyBaseline") for name in available]), version, legacy)
-    unavailable = [name for name, (intro, _, _) in classes.items() if not enabled and intro > version]
+    unavailable = [name for name, (intro, _, _) in classes.items() if name not in available]
     if unavailable: check(label + "_types_denied", refs(unavailable), version, legacy, errors=["only available in iOS"])
     yes = [(owner, member) for owner, members in allowed.items() for member, intro in members.items() if enabled or intro <= version]
     no = [(owner, member) for owner, members in allowed.items() for member, intro in members.items() if not enabled and intro > version]
@@ -153,11 +158,11 @@ for version, legacy in ((5, True), (5, False), (6, True), (7, True), (8, True), 
     # A future method remains unavailable in legacy mode even when its type is
     # lowered; at native targets it follows its original introduction exactly.
     future_yes = [(name, "familyFuture") for name, (intro, _, _) in classes.items() if intro + 1 <= version]
-    future_no = [(name, "familyFuture") for name, (intro, _, _) in classes.items() if (enabled or intro <= version) and intro + 1 > version]
+    future_no = [(name, "familyFuture") for name in available if classes[name][0] + 1 > version]
     if future_yes: check(label + "_future_native", calls(future_yes), version, legacy)
     if future_no: check(label + "_future_denied", calls(future_no), version, legacy, errors=["only available in iOS"])
 # iOS 5.1 must take exactly the same backport path.
-check("target51", refs(classes), 5, True, extra=["-target", "armv7-apple-ios5.1"])
+check("target51", refs(filter(lowered, classes)), 5, True, extra=["-target", "armv7-apple-ios5.1"])
 # Every denied selector is tested independently so one diagnostic cannot mask a
 # missing gate on another selector in an aggregate negative test.
 for owner, members in denied.items():
@@ -176,10 +181,10 @@ for version, legacy in ((5, True), (13, False)):
 check("inherited_members_denied", calls([(owner, member) for owner, members in inherited.items() for member in members]), 5, errors=["only available in iOS 13"])
 check("native_capability_members", calls([(owner, member) for owner, members in capability_denials.items() for member in members]), 13)
 check("native_effects", refs(["UIVisualEffectView", "UIVisualEffect", "UIBlurEffect", "UIVibrancyEffect"]), 8)
-check("clang_target6", refs(["UILayoutGuide"]), 5, True, errors=["only available in iOS 9"], extra=["-clang-target", "armv7-apple-ios6.0"])
-check("clang_simulator", refs(["UILayoutGuide"]), 5, True, errors=["only available in iOS 9"], extra=["-clang-target", "i386-apple-ios5.0-simulator"])
-check("swift7_clang5", refs(["UILayoutGuide"]), 7, True, errors=["only available in iOS 9"], extra=["-clang-target", "armv7-apple-ios5.0"])
-check("swift5_clang7", refs(["UILayoutGuide"]), 5, True, errors=["only available in iOS 9"], extra=["-clang-target", "armv7-apple-ios7.0"])
+check("clang_target6", refs(["UIStackView"]), 5, True, extra=["-clang-target", "armv7-apple-ios6.0"])
+check("clang_simulator", refs(["UIStackView"]), 5, True, errors=["only available in iOS 9"], extra=["-clang-target", "i386-apple-ios5.0-simulator"])
+check("swift7_clang5", refs(["UIStackView"]), 7, True, extra=["-clang-target", "armv7-apple-ios5.0"])
+check("swift5_clang7", refs(["UIStackView"]), 5, True, extra=["-clang-target", "armv7-apple-ios7.0"])
 check("unrelated", "import Unrelated\nfunc f(_ x: Unrelated.UIStackView) {}\n", 5, True, errors=["only available in iOS 9"])
 check("vfl", "import UIKit\nfunc f(_ x: UIKit.SDKObject) -> UIKit.SDKObject { UIKit.NSLayoutConstraint.visualFormat(x, options:x, metrics:x, views:x) }\n", 5, True)
 check("priority", calls([("NSLayoutConstraint", "priority")]), 5, True)
@@ -194,7 +199,7 @@ facades = {"UILayoutGuide": "UICLayoutGuide", "NSLayoutAnchor": "UICLayoutAnchor
            "UIStackView": "UICStackView"}
 facades.update({name: "IBP" + name for name, (intro, _, _) in classes.items() if intro == 13})
 protocols = ("NSCollectionLayoutContainer", "NSCollectionLayoutEnvironment", "NSCollectionLayoutVisibleItem")
-ir_source = "import UIKit\n" + "".join("class Probe_%s: UIKit.%s {}\n" % (name, name) for name in facades)
+ir_source = "import UIKit\n" + "".join("%sclass Probe_%s: UIKit.%s {}\n" % ("" if lowered(name) else "@available(iOS 9.0, *) ", name, name) for name in facades)
 ir_source += "public func zeroAddress() -> UIKit.SDKObject { UIKit.directionalZeroAddress() }\n"
 def conformances():
     return "".join("class Conformance_%s: UIKit.SDKObject, UIKit.%s {\nfunc probe_familyBaseline() -> UIKit.SDKObject { self }\n%s\n}\n" % (name, name, "func probe_traitCollection() -> UIKit.SDKObject { self }" if name == "NSCollectionLayoutEnvironment" else "") for name in protocols)

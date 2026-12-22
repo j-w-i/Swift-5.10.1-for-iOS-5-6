@@ -15,8 +15,10 @@ for module in graph["modules"]:
         command = details["commandLine"]
         for required in ("-enable-legacy-ios5-class-marking", "-sdk", "-resource-dir", "-target"):
             assert required in command, (required, command)
-        assert any("__SWIFT_LEGACY_UIKIT_COLLECTIONS=3" in arg for arg in command), command
-        subprocess.check_call(compiler + command)
+        assert any("__SWIFT_LEGACY_UIKIT_COLLECTIONS=7" in arg for arg in command), command
+        # The scanner's command names the frontend mode itself.
+        base = [arg for arg in compiler if arg != "-frontend"]
+        subprocess.check_call(base + (["-frontend"] if "-frontend" not in command else []) + command)
         break
 else:
     raise AssertionError("UIKit is absent from the Clang dependency graph")

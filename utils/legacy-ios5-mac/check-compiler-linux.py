@@ -6,6 +6,8 @@ Usage: check-compiler-linux.py FRONTEND OUT [NAME_FILTER]
 They target Apple platforms and carry their own SDK stand-ins, so they need no Mac, but lit skips them on a
 Linux host (REQUIRES: objc_interop). This executes their RUN lines with lit's substitutions. FileCheck,
 split-file and llvm-nm come from PATH or $LLVM_TOOLS (Ubuntu: /usr/lib/llvm-18/bin, package llvm-18-tools).
+$RESOURCE_DIR, the OUT/resource directory of a check-overlays-linux.sh armv7 run, supplies the iOS standard library and
+layouts that some tests need; without it those are skipped.
 """
 import os
 from pathlib import Path
@@ -35,9 +37,20 @@ swift = '%s -frontend' % frontend
 substitutions = [
     ('%empty-directory\\(([^)]*)\\)', r'rm -rf \1 && mkdir -p \1'),
     ('%swiftc_driver', str(driver) + ' -disallow-use-new-driver'),
-    ('%target-swift-frontend', swift), ('%swift(?![-\\w])', swift), ('%python', sys.executable),
+    ('%target-swift-frontend', swift), ('%python', sys.executable),
     ('%FileCheck', 'FileCheck'), ('%llvm-nm', 'llvm-nm'),
 ]
+needs_resources = {'legacy_ios5_linebreak', 'legacy_ios5_class_marking_opt_in', 'legacy_ios5_cdecl_imported_declaration'}
+resources = None
+if 'RESOURCE_DIR' in os.environ:
+    resources = out / 'resource'
+    resources.mkdir()
+    for entry in Path(os.environ['RESOURCE_DIR']).resolve().iterdir():
+        (resources / entry.name).symlink_to(entry)
+    if not (resources / 'legacy-collection').exists():
+        # Included by the importer on iOS 5; the tests' SDKs declare what they need themselves.
+        (resources / 'legacy-collection/Headers').mkdir(parents=True)
+        (resources / 'legacy-collection/Headers/UIKitLegacyCollection.h').write_text('')
 passed = failed = 0
 for test in sorted(repo.glob('test/*/legacy_ios5*.swift')):
     if wanted not in test.name:
@@ -45,12 +58,17 @@ for test in sorted(repo.glob('test/*/legacy_ios5*.swift')):
     lines = re.findall(r'^// RUN: (.*)$', test.read_text(), re.M)
     work = out / test.stem
     work.mkdir()
-    if any(re.search('%target-(?!swift-frontend)', line) for line in lines):
-        print('SKIP %s: needs a host standard library' % test.name)
-        continue
+    compiler = swift
+    if test.stem in needs_resources:
+        if not resources:
+            print('SKIP %s: set RESOURCE_DIR' % test.name)
+            continue
+        compiler += ' -resource-dir %s' % resources
     ok = True
     for number, line in enumerate(lines, 1):
-        for pattern, replacement in substitutions:
+        for pattern, replacement in substitutions + [
+                (r'%target-swift-emit-(silgen|ir)', compiler + r' -emit-\1 -target armv7-apple-ios5.0 -sdk ""'),
+                (r'%swift(?![-\w])', compiler)]:
             line = re.sub(pattern, lambda m: m.expand(replacement), line)
         for name, value in (('%t', work / 't'), ('%S', test.parent), ('%s', test)):
             line = re.sub(re.escape(name) + r'(?!\w)', lambda _: str(value), line)

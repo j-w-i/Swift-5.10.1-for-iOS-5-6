@@ -17,8 +17,8 @@
 // RUN: not %swiftc_driver -sdk "" -target arm64-apple-ios7.0 -driver-print-jobs -enable-legacy-ios5-runtime %s 2>&1 | %FileCheck %s --check-prefix=TARGET
 // RUN: not %swiftc_driver -sdk "" -target x86_64-apple-ios7.0-simulator -driver-print-jobs -enable-legacy-ios5-class-marking %s 2>&1 | %FileCheck %s --check-prefix=TARGET
 
-// LEGACY: -enable-legacy-ios5-runtime
-// LEGACY: -resource-dir {{.*}}resources
+// LEGACY-DAG: -enable-legacy-ios5-runtime
+// LEGACY-DAG: -resource-dir {{.*}}resources
 // LEGACY: -no_new_main
 // LEGACY-SAME: {{.*}}resources/iphoneos/crt1.3.1.o
 // LEGACY-SAME: {{.*}}resources/iphoneos/libswiftLegacyIOS5Backports.a
