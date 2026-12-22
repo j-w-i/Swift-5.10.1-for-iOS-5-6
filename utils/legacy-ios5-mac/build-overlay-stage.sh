@@ -36,6 +36,8 @@ LEGACY_DEFINE=(-D LEGACY_IOS5)
 [ "$LEGACY_ARCH" = 1 ] || LEGACY_DEFINE+=(-D LEGACY_ARC_DISPATCH_OBJECTS)
 # The armv7 (legacy) slice's objects are named <Module>510.o; other slices carry their architecture
 # (<Module>510-<arch>.o). link-overlay-stage.sh reads exactly these names.
+# The Mac toolchain is x86_64 (Rosetta on Apple Silicon); a Linux frontend runs natively.
+HOST_ARCH=(); [ "$(uname)" != Darwin ] || HOST_ARCH=(/usr/bin/arch -x86_64)
 OBJECT_SUFFIX="-$ARCH"; [ "$ARCH" = armv7 ] && OBJECT_SUFFIX=""
 mkdir -p "$STAGE/logs"
 build_one() {
@@ -92,7 +94,7 @@ build_one() {
                  -Xcc -I"$STAGE/probes/backports-runtime/include")
     fi
   fi
-  /usr/bin/nice -n 15 /usr/bin/arch -x86_64 "$SWIFTC" ${JOB_FLAGS[@]+"${JOB_FLAGS[@]}"} \
+  /usr/bin/nice -n 15 ${HOST_ARCH[@]+"${HOST_ARCH[@]}"} "$SWIFTC" ${JOB_FLAGS[@]+"${JOB_FLAGS[@]}"} \
     -parse-as-library -module-name "$NAME" -autolink-force-load \
     -target "$ARCH-apple-ios$TARGET" -sdk "$SDK" -resource-dir "$R" ${LEGACY_DEFINE[@]+"${LEGACY_DEFINE[@]}"} \
     -I "$STAGE/probes/dispatch-shims" \
@@ -102,6 +104,10 @@ build_one() {
     -module-link-name "swift$NAME" -swift-version 5 \
     ${EXTRA[@]+"${EXTRA[@]}"} ${CC_FLAGS[@]+"${CC_FLAGS[@]}"} @"$SOURCES_FILE" \
     > "$STAGE/logs/${NAME}.log" 2>&1 || { tail -40 "$STAGE/logs/${NAME}.log" >&2; echo "overlay build failed: $NAME ($ARCH); full log: $STAGE/logs/${NAME}.log" >&2; exit 1; }
+  # Only a warning, but always a bug: an overlay initializer that resolves to itself instead of the SDK's.
+  if grep -E 'infinite recursion|call itself' "$STAGE/logs/${NAME}.log" >&2; then
+    echo "overlay $NAME ($ARCH) has a function that only calls itself" >&2; exit 1
+  fi
 }
 # Overlays import each other's *modules* (Foundation needs CoreGraphics' CGFloat, UIKit needs Foundation,
 # CoreGraphics, QuartzCore, ...), so build them in dependency order, one at a time. Starting them
