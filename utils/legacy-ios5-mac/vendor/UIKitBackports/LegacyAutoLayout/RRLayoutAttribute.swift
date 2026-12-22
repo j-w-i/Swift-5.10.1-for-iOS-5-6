@@ -33,7 +33,8 @@
 //
 //        notAnAttribute = 0, left = 1, right = 2, top = 3, bottom = 4,
 //        leading = 5, trailing = 6, width = 7, height = 8,
-//        centerX = 9, centerY = 10, lastBaseline = 11, firstBaseline = 12
+//        centerX = 9, centerY = 10, lastBaseline = 11, firstBaseline = 12,
+//        leftMargin = 13 ... centerYWithinMargins = 20
 //
 //    Matching UIKit exactly is required for NIB/NSKeyedArchiver compatibility:
 //    archived `NSLayoutConstraint`s store the attribute as an integer
@@ -70,6 +71,16 @@ enum RRLayoutAttribute: Int, Hashable, CaseIterable {
     case lastBaseline = 11
     case firstBaseline = 12
 
+    // iOS 8 margin attributes: the item's edges inset by its `layoutMargins`.
+    case leftMargin = 13
+    case rightMargin = 14
+    case topMargin = 15
+    case bottomMargin = 16
+    case leadingMargin = 17
+    case trailingMargin = 18
+    case centerXWithinMargins = 19
+    case centerYWithinMargins = 20
+
     // MARK: Classification
 
     /// `true` for the two size attributes (`width`, `height`).
@@ -77,28 +88,39 @@ enum RRLayoutAttribute: Int, Hashable, CaseIterable {
         return self == .width || self == .height
     }
 
-    /// `true` for every attribute that describes a position on an item rather
-    /// than its size. Baselines are positions on the vertical axis.
-    var isPositionAttribute: Bool {
-        return self != .notAnAttribute && !isSizeAttribute
+    /// `true` for the attributes that depend on more than the item's frame: baselines and margins.
+    var isContentDependent: Bool {
+        return rawValue >= RRLayoutAttribute.lastBaseline.rawValue
     }
 
-    /// `true` for `firstBaseline` and `lastBaseline`.
-    var isBaselineAttribute: Bool {
-        return self == .firstBaseline || self == .lastBaseline
+    /// `true` for the attributes that swap sides in a right-to-left layout.
+    var isDirectional: Bool {
+        return ignoringMargins == .leading || ignoringMargins == .trailing
     }
 
-    /// The axis the attribute lives on, or `nil` for `notAnAttribute`.
-    ///
-    /// Horizontal attributes: left/right/leading/trailing/width/centerX.
-    /// Vertical attributes: top/bottom/height/centerY/firstBaseline/lastBaseline.
-    var axis: RRLayoutAxis? {
+    /// The attribute a margin attribute is measured from (`leadingMargin` -> `leading`), or `self`.
+    var ignoringMargins: RRLayoutAttribute {
         switch self {
+        case .leftMargin: return .left
+        case .rightMargin: return .right
+        case .topMargin: return .top
+        case .bottomMargin: return .bottom
+        case .leadingMargin: return .leading
+        case .trailingMargin: return .trailing
+        case .centerXWithinMargins: return .centerX
+        case .centerYWithinMargins: return .centerY
+        default: return self
+        }
+    }
+
+    /// The axis the attribute lives on, or `nil` for `notAnAttribute`. A margin attribute shares its edge's axis.
+    var axis: RRLayoutAxis? {
+        switch ignoringMargins {
         case .notAnAttribute:
             return nil
         case .left, .right, .leading, .trailing, .width, .centerX:
             return .horizontal
-        case .top, .bottom, .height, .centerY, .firstBaseline, .lastBaseline:
+        default:
             return .vertical
         }
     }

@@ -25,6 +25,15 @@ private final class LegacyConstraintTemplate: NSObject {
             attribute: RRLayoutAttribute(rawValue: secondAttribute)!, multiplier: multiplier, constant: constant)
         return self
     }
+    /// Nib decoding. A constraint UIKit would refuse to decode keeps the nib loadable: its model has no items, so
+    /// the engine ignores it.
+    @objc(initWithCoder:)
+    dynamic func decode(_ coder: NSCoder) -> AnyObject {
+        model = LegacyAutoLayoutNibCoding.constraint(from: coder)
+            ?? RRLayoutConstraint(uncheckedItem: nil, attribute: .notAnAttribute, relatedBy: .equal, toItem: nil,
+                                  attribute: .notAnAttribute, multiplier: 1, constant: 0)
+        return self
+    }
     @objc dynamic var firstItem: AnyObject? { model.firstItem as AnyObject? }
     @objc dynamic var secondItem: AnyObject? { model.secondItem as AnyObject? }
     @objc dynamic var firstAttribute: Int { model.firstAttribute.rawValue }
@@ -43,24 +52,34 @@ private final class LegacyConstraintTemplate: NSObject {
         get { model.identifier }
         set { model.identifier = newValue }
     }
+    @objc dynamic var shouldBeArchived: Bool {
+        get { model.shouldBeArchived }
+        set { model.shouldBeArchived = newValue }
+    }
     @objc(setActive:)
     dynamic func setActive(_ value: Bool) { isActive = value }
 
+    /// Installs the constraint through the ordinary UIView API, so `-[UIView constraints]` lists this object.
     @objc dynamic var isActive: Bool {
-        get { model.legacyIsActive }
+        get { model.installedOn != nil }
         set {
+            guard newValue != (model.installedOn != nil) else { return }
             let start = LegacyBridgeStats.begin()
             LegacyBridgeStats.beginActivation()
             defer {
                 LegacyBridgeStats.endActivation()
                 if start != 0 { LegacyBridgeStats.record(start, &LegacyBridgeStats.templateActive) }
             }
-            let toggleStart = LegacyBridgeStats.begin()
-            model.legacyIsActive = newValue
-            if toggleStart != 0 { LegacyBridgeStats.record(toggleStart, &LegacyBridgeStats.templateActiveDispatch) }
-            guard let view = model.firstItem as? UIView else { return }
-            if newValue { view.legacyAddConstraint(model) }
-            else { view.legacyRemoveConstraint(model) }
+            guard newValue else {
+                _ = (model.installedOn as? UIView)?.perform(LegacyHookSelector.removeConstraint_, with: self)
+                return
+            }
+            LegacyAutoLayout.ensureInstalled()
+            guard let owner = model.closestCommonAncestor as? UIView else {
+                NSException(name: .genericException, reason: model.noCommonAncestorReason, userInfo: nil).raise()
+                return
+            }
+            _ = owner.perform(LegacyHookSelector.addConstraint_, with: self)
         }
     }
 }
@@ -129,7 +148,7 @@ internal nonisolated func registerNativeAutoLayoutAPI() {
     guard LegacyAutoLayout.isRequired else { return }
     if LegacyBridgeStats.enabled { LegacyBridgeStats.registerNativeRuns &+= 1 }
 
-    let existing = objc_getClass("NSLayoutConstraint") as? AnyClass
+    let existing: AnyClass? = objc_getClass("NSLayoutConstraint") as? AnyClass
     let cls: AnyClass
     if let existing = existing {
         cls = existing

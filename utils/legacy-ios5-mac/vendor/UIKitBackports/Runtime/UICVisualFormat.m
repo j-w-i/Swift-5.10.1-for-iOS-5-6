@@ -1,40 +1,51 @@
-// Author-owned bounded VFL parser. See THIRD-PARTY-NOTICES.md.
+// Author-owned parser for Apple's documented visual format grammar. See THIRD-PARTY-NOTICES.md.
 #import "UICVisualFormat.h"
 @protocol UICVFLView
 - (id)superview;
+- (id)owningView;
 @end
-static void UICVFLFail(NSString *format, NSString *reason) {
-    [NSException raise:NSInvalidArgumentException format:@"Unsupported visual format '%@': %@", format, reason];
+// UIKit's wording: the problem, the format, and a caret under the position the parser had reached.
+static void UICVFLFail(NSString *format, NSUInteger position, NSString *reason) {
+    NSString *caret = [@"" stringByPaddingToLength:position withString:@" " startingAtIndex:0];
+    [NSException raise:NSInvalidArgumentException format:@"Unable to parse constraint format: \n%@ \n%@ \n%@^", reason, format, caret];
 }
-static NSDictionary *UICVFLPredicate(NSString *source, NSString *format, NSDictionary *metrics, NSDictionary *views, BOOL allowView) {
-    NSString *text = source;
+static double UICVFLNumber(NSString *raw, NSString *format, NSUInteger position, NSDictionary *metrics) {
+    NSNumber *metric = [metrics objectForKey:raw];
+    if (metric) return [metric doubleValue];
+    double value = 0;
+    NSScanner *scanner = [NSScanner scannerWithString:raw];
+    if (![scanner scanDouble:&value] || ![scanner isAtEnd])
+        UICVFLFail(format, position, [NSString stringWithFormat:@"Expected a number, or a name from the metrics dictionary, instead of '%@'.", raw]);
+    return value;
+}
+/// One predicate: (<relation>)?(<number, metric or view>)(@<priority>)?
+static NSDictionary *UICVFLPredicate(NSString *text, NSString *format, NSUInteger position, NSDictionary *metrics, NSDictionary *views) {
     NSInteger relation = 0;
     if ([text hasPrefix:@">="]) { relation = 1; text = [text substringFromIndex:2]; }
     else if ([text hasPrefix:@"<="]) { relation = -1; text = [text substringFromIndex:2]; }
     else if ([text hasPrefix:@"=="]) text = [text substringFromIndex:2];
     NSArray *parts = [text componentsSeparatedByString:@"@"];
-    if ([parts count] > 2) UICVFLFail(format, @"multiple priority suffixes");
-    float priority = 1000;
+    if ([parts count] > 2) UICVFLFail(format, position, @"A predicate can have only one priority.");
+    double priority = 1000;
     if ([parts count] == 2) {
-        NSString *raw = [parts objectAtIndex:1];
-        NSNumber *metric = [metrics objectForKey:raw];
-        double value = 0;
-        NSScanner *scanner = [NSScanner scannerWithString:raw];
-        if (metric) value = [metric doubleValue];
-        else if (![scanner scanDouble:&value] || ![scanner isAtEnd]) UICVFLFail(format, @"invalid priority");
-        if (value <= 0 || value > 1000) UICVFLFail(format, @"priority must be in (0,1000]");
-        priority = value;
+        priority = UICVFLNumber([parts objectAtIndex:1], format, position, metrics);
+        if (priority <= 0 || priority > 1000) UICVFLFail(format, position, @"A priority must be greater than 0 and at most 1000.");
     }
     NSString *raw = [parts objectAtIndex:0];
-    if (![raw length]) UICVFLFail(format, @"empty predicate");
-    NSNumber *metric = [metrics objectForKey:raw];
-    id other = allowView ? [views objectForKey:raw] : nil;
-    double value = 0;
-    NSScanner *scanner = [NSScanner scannerWithString:raw];
-    if (metric) value = [metric doubleValue];
-    else if (!other && (![scanner scanDouble:&value] || ![scanner isAtEnd]))
-        UICVFLFail(format, @"expected a numeric constant, metric, or view name; ranges/multipliers are not implemented");
-    return @{ @"relation": @(relation), @"priority": @(priority), @"value": @(value), @"other": other ?: [NSNull null] };
+    id other = [metrics objectForKey:raw] ? nil : [views objectForKey:raw];
+    double value = other ? 0 : UICVFLNumber(raw, format, position, metrics);
+    return @{ @"relation": @(relation), @"priority": @((float)priority), @"value": @(value), @"other": other ?: [NSNull null] };
+}
+/// A comma-separated predicate list. `views` is nil where a view name is not allowed (spacing).
+static NSArray *UICVFLPredicates(NSString *text, NSString *format, NSUInteger position, NSDictionary *metrics, NSDictionary *views) {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSString *part in [text componentsSeparatedByString:@","])
+        [result addObject:UICVFLPredicate(part, format, position, metrics, views)];
+    return result;
+}
+static id UICVFLSuperview(id view) {
+    if ([view respondsToSelector:@selector(superview)]) return [(id<UICVFLView>)view superview];
+    return [view respondsToSelector:@selector(owningView)] ? [(id<UICVFLView>)view owningView] : nil;   // layout guide
 }
 static id UICVFLConstraint(id first, NSInteger firstAttribute, id second, NSInteger secondAttribute, NSDictionary *predicate) {
     id other = [predicate objectForKey:@"other"];
@@ -45,87 +56,97 @@ static id UICVFLConstraint(id first, NSInteger firstAttribute, id second, NSInte
     return result;
 }
 NSArray *UICConstraintsWithVisualFormat(NSString *format, NSUInteger options, NSDictionary *metrics, NSDictionary *views) {
-    if (![format isKindOfClass:[NSString class]]) UICVFLFail(format, @"format must be a string");
+    if (![format isKindOfClass:[NSString class]]) UICVFLFail(format, 0, @"The format must be a string.");
     NSString *text = [[format componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] componentsJoinedByString:@""];
-    BOOL horizontal = [text hasPrefix:@"H:"];
-    if (!horizontal && ![text hasPrefix:@"V:"]) UICVFLFail(format, @"expected H: or V: direction");
-    NSUInteger direction = options & (3u << 16);
-    if (direction == (3u << 16) || options & ~((3u << 16) | 0xffe)) UICVFLFail(format, @"unsupported format options");
+    if ([text length] != [format length]) format = text;     // positions are reported in the text that is parsed
+    BOOL vertical = [text hasPrefix:@"V:"], horizontal = !vertical;
+    NSUInteger cursor = vertical || [text hasPrefix:@"H:"] ? 2 : 0;      // the orientation is optional: horizontal
+    // Alignment bits are 1 << attribute, left (1) to first baseline (12); bits 16 and 17 are the direction.
+    const NSUInteger directionMask = 3u << 16, alignmentMask = 0x1ffe;
+    NSUInteger direction = options & directionMask;
+    if (direction == directionMask || options & ~(directionMask | alignmentMask)) UICVFLFail(format, 0, @"Unsupported format options.");
     NSInteger nearAttribute = horizontal ? (direction == 0 ? 5 : direction == (2u << 16) ? 2 : 1) : 3;
     NSInteger farAttribute = horizontal ? (direction == 0 ? 6 : direction == (2u << 16) ? 1 : 2) : 4;
     NSInteger sizeAttribute = horizontal ? 7 : 8;
+    const NSInteger marginOffset = 12;                       // left (1) -> leftMargin (13), and so on
+    // The chain: views (NSNull for the container) and the gaps between them. A gap is a list of predicates, or
+    // NSNull for the standard spacing a lone "-" stands for.
     NSMutableArray *nodes = [NSMutableArray array], *gaps = [NSMutableArray array], *result = [NSMutableArray array];
-    NSUInteger cursor = 2;
     BOOL expectNode = YES;
     while (cursor < [text length]) {
         unichar character = [text characterAtIndex:cursor];
+        NSRange rest = NSMakeRange(cursor + 1, [text length] - cursor - 1);
         if (expectNode) {
             if (character == '|') { [nodes addObject:[NSNull null]]; cursor++; }
             else if (character == '[') {
-                NSRange close = [text rangeOfString:@"]" options:0 range:NSMakeRange(cursor + 1, [text length] - cursor - 1)];
-                if (close.location == NSNotFound) UICVFLFail(format, @"unterminated view");
+                NSRange close = [text rangeOfString:@"]" options:0 range:rest];
+                if (close.location == NSNotFound) UICVFLFail(format, cursor, @"Expected a ']' after the view.");
                 NSString *body = [text substringWithRange:NSMakeRange(cursor + 1, close.location - cursor - 1)];
                 NSRange opening = [body rangeOfString:@"("];
                 NSString *name = opening.location == NSNotFound ? body : [body substringToIndex:opening.location];
                 id view = [views objectForKey:name];
-                if (!view) UICVFLFail(format, [@"unknown view " stringByAppendingString:name]);
+                if (!view) UICVFLFail(format, cursor + 1 + [name length], [name stringByAppendingString:@" is not a key in the views dictionary."]);
                 [nodes addObject:view];
                 if (opening.location != NSNotFound) {
-                    if (![body hasSuffix:@")"]) UICVFLFail(format, @"unterminated size predicate");
+                    if (![body hasSuffix:@")"]) UICVFLFail(format, close.location, @"Expected a ')' after the size.");
                     NSString *raw = [body substringWithRange:NSMakeRange(opening.location + 1, [body length] - opening.location - 2)];
-                    if ([raw rangeOfString:@","].location != NSNotFound) UICVFLFail(format, @"multiple predicates/ranges are not implemented");
-                    NSDictionary *predicate = UICVFLPredicate(raw, format, metrics, views, YES);
-                    [result addObject:UICVFLConstraint(view, sizeAttribute, nil, sizeAttribute, predicate)];
+                    for (NSDictionary *predicate in UICVFLPredicates(raw, format, cursor + 2 + opening.location, metrics, views))
+                        [result addObject:UICVFLConstraint(view, sizeAttribute, nil, sizeAttribute, predicate)];
                 }
                 cursor = close.location + 1;
-            } else UICVFLFail(format, @"expected [view] or container |");
-            expectNode = NO;
+            } else UICVFLFail(format, cursor, @"Expected a view, or '|' for the superview.");
+        } else if (character != '-') {
+            [gaps addObject:UICVFLPredicates(@"0", format, cursor, nil, nil)];
         } else {
-            NSString *raw = @"0";
-            if (character == '-') {
-                cursor++; raw = @"8";
-                if (cursor < [text length] && [text characterAtIndex:cursor] == '(') {
-                    NSRange close = [text rangeOfString:@")" options:0 range:NSMakeRange(cursor + 1, [text length] - cursor - 1)];
-                    if (close.location == NSNotFound) UICVFLFail(format, @"unterminated spacing predicate");
-                    raw = [text substringWithRange:NSMakeRange(cursor + 1, close.location - cursor - 1)];
-                    cursor = close.location + 1;
-                    if (cursor >= [text length] || [text characterAtIndex:cursor] != '-') UICVFLFail(format, @"spacing predicate requires trailing -");
-                    cursor++;
-                } else if (cursor < [text length] && [text characterAtIndex:cursor] != '[' && [text characterAtIndex:cursor] != '|') {
-                    NSRange dash = [text rangeOfString:@"-" options:0 range:NSMakeRange(cursor, [text length] - cursor)];
-                    if (dash.location == NSNotFound) UICVFLFail(format, @"metric spacing requires trailing -");
-                    raw = [text substringWithRange:NSMakeRange(cursor, dash.location - cursor)]; cursor = dash.location + 1;
-                }
+            unichar next = ++cursor < [text length] ? [text characterAtIndex:cursor] : 0;
+            if (next == '[' || next == '|') [gaps addObject:[NSNull null]];
+            else {
+                BOOL list = next == '(';
+                if (list) cursor++;
+                NSRange close = [text rangeOfString:list ? @")-" : @"-" options:0 range:NSMakeRange(cursor, [text length] - cursor)];
+                if (close.location == NSNotFound) UICVFLFail(format, cursor, @"Expected a '-' after the spacing.");
+                NSString *raw = [text substringWithRange:NSMakeRange(cursor, close.location - cursor)];
+                [gaps addObject:UICVFLPredicates(raw, format, cursor, metrics, nil)];
+                cursor = NSMaxRange(close);
             }
-            [gaps addObject:UICVFLPredicate(raw, format, metrics, views, NO)];
-            expectNode = YES;
         }
+        expectNode = !expectNode;
     }
-    if (expectNode || ![nodes count] || [gaps count] + 1 != [nodes count]) UICVFLFail(format, @"incomplete view chain");
+    if (expectNode) UICVFLFail(format, cursor, @"Expected a view.");
     id container = nil;
-    NSMutableArray *actualViews = [NSMutableArray array];
+    NSMutableArray *chained = [NSMutableArray array];
     for (id view in nodes) if (view != [NSNull null]) {
-        id candidate = [(id<UICVFLView>)view superview];
-        if (candidate) { if (container && container != candidate) UICVFLFail(format, @"views must share one container"); container = candidate; }
-        [actualViews addObject:view];
+        id candidate = UICVFLSuperview(view);
+        if (candidate) { if (container && container != candidate) UICVFLFail(format, cursor, @"The views must share one superview."); container = candidate; }
+        [chained addObject:view];
     }
-    if (![actualViews count]) UICVFLFail(format, @"no views in format");
+    if (![chained count]) UICVFLFail(format, cursor, @"Expected a view.");
     for (NSUInteger index = 0; index < [gaps count]; index++) {
-        id previous = [nodes objectAtIndex:index], next = [nodes objectAtIndex:index + 1];
+        id previous = [nodes objectAtIndex:index], next = [nodes objectAtIndex:index + 1], gap = [gaps objectAtIndex:index];
         BOOL start = previous == [NSNull null], end = next == [NSNull null];
-        if ((start && index != 0) || (end && index + 2 != [nodes count]) || (start && end)) UICVFLFail(format, @"container marker only allowed at chain ends");
-        if ((start || end) && !container) UICVFLFail(format, @"container marker requires a superview");
-        [result addObject:UICVFLConstraint(end ? container : next, end ? farAttribute : nearAttribute,
-                                          start ? container : previous, start ? nearAttribute : farAttribute,
-                                          [gaps objectAtIndex:index])];
+        if ((start && index != 0) || (end && index + 2 != [nodes count])) UICVFLFail(format, cursor, @"'|' is allowed only at the ends.");
+        if ((start || end) && !container)
+            UICVFLFail(format, start ? 0 : cursor, @"Unable to interpret '|' character, because the related view doesn't have a superview");
+        NSInteger edge = end ? farAttribute : nearAttribute, previousEdge = start ? nearAttribute : farAttribute;
+        if (gap == [NSNull null]) {
+            // The standard spacing: 8 between siblings, the container's layoutMargins at its edges.
+            if (end) edge += marginOffset;
+            if (start) previousEdge += marginOffset;
+            gap = UICVFLPredicates(start || end ? @"0" : @"8", format, cursor, nil, nil);
+        }
+        for (NSDictionary *predicate in gap)
+            [result addObject:UICVFLConstraint(end ? container : next, edge, start ? container : previous, previousEdge, predicate)];
     }
-    for (NSInteger attribute = 1; attribute <= 11; attribute++) if (options & (1u << attribute)) {
-        if ((horizontal && (attribute == 1 || attribute == 2 || attribute == 5 || attribute == 6 || attribute == 9)) ||
-            (!horizontal && (attribute == 3 || attribute == 4 || attribute == 10 || attribute == 11)))
-            UICVFLFail(format, @"alignment options must be perpendicular to the chain");
-        id first = [actualViews objectAtIndex:0];
-        for (NSUInteger index = 1; index < [actualViews count]; index++)
-            [result addObject:UICMakeConstraint([actualViews objectAtIndex:index], attribute, 0, first, attribute, 1, 0)];
+    // Aligning along the chain's own axis would contradict it.
+    const NSUInteger horizontalEdges = 1u << 1 | 1u << 2 | 1u << 5 | 1u << 6 | 1u << 9;
+    if (options & alignmentMask & (horizontal ? horizontalEdges : ~horizontalEdges))
+        UICVFLFail(format, cursor, horizontal ?
+            @"Options mask required views to be aligned on a horizontal edge, which is not allowed for layout that is also horizontal." :
+            @"Options mask required views to be aligned on a vertical edge, which is not allowed for layout that is also vertical.");
+    for (NSInteger attribute = 1; attribute <= 12; attribute++) if (options & (1u << attribute)) {
+        id first = [chained objectAtIndex:0];
+        for (NSUInteger index = 1; index < [chained count]; index++)
+            [result addObject:UICMakeConstraint([chained objectAtIndex:index], attribute, 0, first, attribute, 1, 0)];
     }
     return result;
 }

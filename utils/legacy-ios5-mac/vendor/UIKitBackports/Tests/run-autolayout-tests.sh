@@ -18,6 +18,8 @@
 #   FRONTEND   optional patched swift-frontend for the armv7 overlay typecheck
 #   SDK        required together with FRONTEND
 #   STAGE      prepared stage (bootstrap) required together with FRONTEND
+#   SWIFTC     host swiftc off macOS (default: swiftc from PATH)
+#   HOST_CLANG host clang (default /usr/bin/clang)
 #   CLANG AR   clang/ar for the staging step (defaults: /usr/bin/clang, /usr/bin/ar)
 #
 # Step 4 (optional) cross-checks that the staged overlay sources still type-check
@@ -31,6 +33,8 @@ REPO=${REPO:-$(CDPATH= cd -- "$VENDOR/../../../.." && pwd -P)}
 # the reference does not move when newer engine commits land.
 GOLDEN_REF=${GOLDEN_REF:-f27d2e0b}
 PY=${PYTHON:-python3}
+HOST_CLANG=${HOST_CLANG:-/usr/bin/clang}
+. "$HERE/host-tools.sh"
 OUT=${1:?Usage: run-autolayout-tests.sh OUT [ROWS...]}
 shift || true
 ROWS=("$@")
@@ -39,8 +43,11 @@ ROWS=("$@")
 [ ! -e "$OUT" ] && [ ! -L "$OUT" ] || { echo "Refusing existing output: $OUT" >&2; exit 1; }
 mkdir -p "$OUT/build/parity" "$OUT/build/bench" "$OUT/build/golden-current" \
          "$OUT/build/golden-baseline" "$OUT/build/cassowary"
+host_prepare "$OUT/build"
 
 ENGINE_SOURCES=(
+  LegacyAutoLayout/LegacyConstraintOwnership.swift
+  LegacyAutoLayout/LegacyNibConstraintCoding.swift
   LegacyAutoLayout/LegacyLayoutEngine.swift
   LegacyAutoLayout/LegacyLayoutGeneration.swift
   LegacyAutoLayout/LegacyLayoutItem.swift
@@ -62,29 +69,7 @@ BASELINE_SOURCES=(
   LegacyAutoLayout/RRLayoutRelation.swift
 )
 
-STUBS="$OUT/build/stubs.swift"
-cat > "$STUBS" <<'SWIFT'
-import Foundation
-enum LegacyAutoLayout {
-    static func ensureInstalled() {}
-    static var isActive: Bool { false }
-}
-func retainNativeAPIBootstrap() {}
-#if !canImport(UIKit)
-/// The engine's debug-only diagnostics downcast layout items to `UIView`. Host parity builds have no
-/// UIKit, so provide the minimal stand-in they need; nothing in the measured code path uses it.
-public class UIView {
-    public var window: UIWindow? { return nil }
-}
-public class UIWindow {
-    public var screen: UIScreen { return UIScreen.main }
-}
-public class UIScreen {
-    public static let main = UIScreen()
-    public var scale: Double { return 1 }
-}
-#endif
-SWIFT
+STUBS="$VENDOR/Tests/host_stubs.swift"
 
 ENGINE_PATHS=()
 for rel in "${ENGINE_SOURCES[@]}"; do ENGINE_PATHS+=("$VENDOR/$rel"); done
@@ -105,14 +90,14 @@ echo 'PASS: hook dispatch audit detects the pre-fix crash pattern and accepts th
 CASS="$OUT/build/cassowary"
 echo "=== building Cassowary + engine (current tree)"
 # The C core is linked straight into the Cassowary library: the Swift facade calls it through @_silgen_name.
-/usr/bin/clang -O2 -ffp-contract=off -c "$VENDOR/CassowaryC/CassowaryC.c" -o "$CASS/CassowaryC.o"
-/usr/bin/xcrun swiftc -emit-module -emit-library -module-name Cassowary -O \
+host_clang -O2 -ffp-contract=off -c "$VENDOR/CassowaryC/CassowaryC.c" -o "$CASS/CassowaryC.o"
+host_swiftc -emit-module -emit-library -module-name Cassowary -O \
   "$VENDOR"/Cassowary/*.swift "$CASS/CassowaryC.o" \
-  -o "$CASS/libCassowary.dylib" -emit-module-path "$CASS/Cassowary.swiftmodule"
+  -o "$CASS/libCassowary.$HOST_DYLIB" -emit-module-path "$CASS/Cassowary.swiftmodule"
 
 build_host() { # dir extra-flags...
   local dir=$1; shift
-  /usr/bin/xcrun swiftc -O "$@" -I "$CASS" -L "$CASS" -lCassowary \
+  host_swiftc -O "$@" -I "$CASS" -L "$CASS" -lCassowary \
     "$STUBS" "${ENGINE_PATHS[@]}" \
     "$VENDOR/Tests/AutoLayoutTestSupport.swift" \
     "$dir/main.swift" -o "$dir/program"
@@ -124,8 +109,14 @@ build_host "$OUT/build/parity"
 build_host "$OUT/build/bench"
 
 echo "=== 1. engine parity suite"
-"$OUT/build/parity/program" > "$OUT/parity.log" 2>&1
+host_run "$CASS" "$OUT/build/parity/program" > "$OUT/parity.log" 2>&1
 cat "$OUT/parity.log"
+
+echo "=== 1b. attributes, ownership and nib decoding"
+mkdir -p "$OUT/build/attributes"
+cp "$VENDOR/Tests/autolayout_attributes.swift" "$OUT/build/attributes/main.swift"
+build_host "$OUT/build/attributes"
+host_run "$CASS" "$OUT/build/attributes/program"
 
 echo "=== 2. golden frames vs engine from git HEAD"
 BASELINE_DIR="$OUT/baseline"
@@ -140,22 +131,22 @@ for base in $(git -C "$REPO" ls-tree --name-only "$GOLDEN_REF" "utils/legacy-ios
   git -C "$REPO" show "$GOLDEN_REF:utils/legacy-ios5-mac/vendor/UIKitBackports/Cassowary/$base" \
     > "$BASELINE_DIR/Cassowary/$base"
 done
-/usr/bin/xcrun swiftc -emit-module -emit-library -module-name Cassowary -O \
+host_swiftc -emit-module -emit-library -module-name Cassowary -O \
   "$BASELINE_DIR"/Cassowary/*.swift \
-  -o "$BASELINE_DIR/libCassowary.dylib" -emit-module-path "$BASELINE_DIR/Cassowary.swiftmodule"
+  -o "$BASELINE_DIR/libCassowary.$HOST_DYLIB" -emit-module-path "$BASELINE_DIR/Cassowary.swiftmodule"
 BASELINE_ENGINE=()
 for rel in "${BASELINE_SOURCES[@]}"; do BASELINE_ENGINE+=("$BASELINE_DIR/$rel"); done
 
 cp "$VENDOR/Tests/autolayout_golden.swift" "$OUT/build/golden-current/main.swift"
 cp "$VENDOR/Tests/autolayout_golden.swift" "$OUT/build/golden-baseline/main.swift"
-/usr/bin/xcrun swiftc -O -DNEW_ENGINE -I "$CASS" -L "$CASS" -lCassowary \
+host_swiftc -O -DNEW_ENGINE -I "$CASS" -L "$CASS" -lCassowary \
   "$STUBS" "${ENGINE_PATHS[@]}" "$OUT/build/golden-current/main.swift" \
   -o "$OUT/build/golden-current/program"
-/usr/bin/xcrun swiftc -O -I "$BASELINE_DIR" -L "$BASELINE_DIR" -lCassowary \
+host_swiftc -O -I "$BASELINE_DIR" -L "$BASELINE_DIR" -lCassowary \
   "$STUBS" "${BASELINE_ENGINE[@]}" "$OUT/build/golden-baseline/main.swift" \
   -o "$OUT/build/golden-baseline/program"
-"$OUT/build/golden-baseline/program" > "$OUT/golden-baseline.txt"
-"$OUT/build/golden-current/program" > "$OUT/golden-current.txt"
+host_run "$BASELINE_DIR" "$OUT/build/golden-baseline/program" > "$OUT/golden-baseline.txt"
+host_run "$CASS" "$OUT/build/golden-current/program" > "$OUT/golden-current.txt"
 "$PY" - "$OUT/golden-baseline.txt" "$OUT/golden-current.txt" <<'PY'
 import sys
 baseline, current = sys.argv[1], sys.argv[2]
@@ -182,21 +173,21 @@ echo "=== 2b. presolve differential (presolve on vs disabled, frames within 1e-6
 mkdir -p "$OUT/build/presolve-diff"
 cp "$VENDOR/Tests/autolayout_presolve_diff.swift" "$OUT/build/presolve-diff/main.swift"
 build_host "$OUT/build/presolve-diff"
-"$OUT/build/presolve-diff/program" > "$OUT/presolve-diff.log" 2>&1
+host_run "$CASS" "$OUT/build/presolve-diff/program" > "$OUT/presolve-diff.log" 2>&1
 cat "$OUT/presolve-diff.log"
 
 echo "=== 2c. broken/relaxed-constraint diagnostics (presolve vs presolve-off vs f27d2e0b)"
 mkdir -p "$OUT/build/broken-diag-current" "$OUT/build/broken-diag-baseline"
 cp "$VENDOR/Tests/autolayout_broken_diag.swift" "$OUT/build/broken-diag-current/main.swift"
 cp "$VENDOR/Tests/autolayout_broken_diag.swift" "$OUT/build/broken-diag-baseline/main.swift"
-/usr/bin/xcrun swiftc -O -DNEW_ENGINE -I "$CASS" -L "$CASS" -lCassowary \
+host_swiftc -O -DNEW_ENGINE -I "$CASS" -L "$CASS" -lCassowary \
   "$STUBS" "${ENGINE_PATHS[@]}" "$OUT/build/broken-diag-current/main.swift" \
   -o "$OUT/build/broken-diag-current/program"
-/usr/bin/xcrun swiftc -O -I "$BASELINE_DIR" -L "$BASELINE_DIR" -lCassowary \
+host_swiftc -O -I "$BASELINE_DIR" -L "$BASELINE_DIR" -lCassowary \
   "$STUBS" "${BASELINE_ENGINE[@]}" "$OUT/build/broken-diag-baseline/main.swift" \
   -o "$OUT/build/broken-diag-baseline/program"
-"$OUT/build/broken-diag-current/program" > "$OUT/broken-diag-current.txt"
-"$OUT/build/broken-diag-baseline/program" > "$OUT/broken-diag-baseline.txt"
+host_run "$CASS" "$OUT/build/broken-diag-current/program" > "$OUT/broken-diag-current.txt"
+host_run "$BASELINE_DIR" "$OUT/build/broken-diag-baseline/program" > "$OUT/broken-diag-baseline.txt"
 "$PY" - "$OUT/broken-diag-current.txt" "$OUT/broken-diag-baseline.txt" <<'PYDIAG'
 import sys
 def read(path, mode_filter=None):
@@ -228,7 +219,7 @@ print('PASS: %d conflict scenarios (%d broken/relaxed constraints) report identi
 PYDIAG
 
 echo "=== 3. benchmark"
-LEGACY_AUTOLAYOUT_STATS=1 "$OUT/build/bench/program" persistent 5 3 \
+LEGACY_AUTOLAYOUT_STATS=1 host_run "$CASS" "$OUT/build/bench/program" persistent 5 3 \
   > /dev/null 2> "$OUT/stats.log"
 grep -qE "action=(cached|fast)" "$OUT/stats.log" || {
   echo 'FAIL: LEGACY_AUTOLAYOUT_STATS=1 did not report cached passes' >&2
@@ -238,8 +229,8 @@ grep -qE "action=(cached|fast)" "$OUT/stats.log" || {
 echo "PASS: LEGACY_AUTOLAYOUT_STATS=1 per-pass counters:"; cat "$OUT/stats.log"
 rm -f "$OUT/bench.log"
 for rows in "${ROWS[@]}"; do
-  "$OUT/build/bench/program" rebuild "$rows" 3 | tee -a "$OUT/bench.log"
-  "$OUT/build/bench/program" persistent "$rows" 10 | tee -a "$OUT/bench.log"
+  host_run "$CASS" "$OUT/build/bench/program" rebuild "$rows" 3 | tee -a "$OUT/bench.log"
+  host_run "$CASS" "$OUT/build/bench/program" persistent "$rows" 10 | tee -a "$OUT/bench.log"
 done
 
 if [ -n "${FRONTEND:-}" ]; then

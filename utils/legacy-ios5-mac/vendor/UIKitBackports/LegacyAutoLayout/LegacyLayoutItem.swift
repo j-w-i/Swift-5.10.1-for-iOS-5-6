@@ -160,6 +160,17 @@ protocol LegacyLayoutItem: AnyObject {
     /// Distance from the item's last baseline down to its bottom edge, or `nil`
     /// when the item has no last baseline.
     var layoutLastBaselineOffsetFromBottom: CGFloat? { get }
+
+    /// The item's `layoutMargins`, which the margin attributes inset its edges by.
+    var layoutMarginInsets: LegacyLayoutMargins { get }
+}
+
+/// `UIEdgeInsets` for the portable engine.
+struct LegacyLayoutMargins: Equatable {
+    var top, left, bottom, right: CGFloat
+
+    /// `UIView.layoutMargins`' documented default.
+    static let standard = LegacyLayoutMargins(top: 8, left: 8, bottom: 8, right: 8)
 }
 
 // MARK: - Defaults
@@ -210,6 +221,8 @@ extension LegacyLayoutItem {
         _ = axis
         return RRLayoutPriorityValue.defaultHigh
     }
+
+    var layoutMarginInsets: LegacyLayoutMargins { .standard }
 
     /// No first baseline provider.
     var layoutFirstBaselineOffsetFromTop: CGFloat? {

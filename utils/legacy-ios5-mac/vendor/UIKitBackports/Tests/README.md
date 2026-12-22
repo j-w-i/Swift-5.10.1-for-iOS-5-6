@@ -2,7 +2,7 @@
 
 Host-side tests for the legacy Auto Layout engine (`LegacyAutoLayout/`). The
 harness builds the portable engine sources (no UIKit) against the vendored
-Cassowary module and runs three things:
+Cassowary module and runs:
 
 1. **Parity suite** (`autolayout_parity.swift`): the persistent incremental
    engine vs a rebuild-per-pass engine on identical trees, comparing frames and
@@ -11,11 +11,13 @@ Cassowary module and runs three things:
    autoresizing translation, layout-guide participation and intrinsic-size
    changes, plus the stats contract (first pass rebuilds, clean passes are
    cached).
-2. **Golden frames** (`autolayout_golden.swift`): the same scenario script is
-   compiled against the engine from `git HEAD` (previous rebuild-per-pass
-   implementation) and against the current engine; every frame must agree within
+2. **Attributes, ownership and nib decoding** (`autolayout_attributes.swift`):
+   margin and baseline attributes (values, legal pairings, RTL, invalidation),
+   the closest-common-ancestor rule and archived constraint decoding.
+3. **Golden frames** (`autolayout_golden.swift`): the same scenario script is
+   compiled against the pinned rebuild-per-pass engine (`GOLDEN_REF`) and against the current engine; every frame must agree within
    1e-6. This is the "no behaviour change" evidence.
-3. **Benchmark** (`albench_main.swift`): a synthetic hierarchy of N rows (4
+4. **Benchmark** (`albench_main.swift`): a synthetic hierarchy of N rows (4
    constraints each) in `rebuild` mode (old behaviour) and `persistent` mode
    (incremental solver). Reports first-pass, steady-state and average µs, plus
    the engine counters.
@@ -25,6 +27,17 @@ Cassowary module and runs three things:
 ```sh
 vendor/UIKitBackports/Tests/run-autolayout-tests.sh /tmp/al-harness 5 50 200
 ```
+
+`run-fitting-tests.sh`, `run-cassowary-c-diff.sh` and `run-autolayout-tests.sh` run
+on macOS and on Linux; `host-tools.sh` selects the tools. On Linux set `SWIFTC` to a
+Swift 5.10 `swiftc` (or put it on `PATH`) and `HOST_CLANG` to a clang that has the
+sanitizer runtimes (the one in the Swift toolchain does); work directories go to
+`TMPDIR`. `run-vfl-tests.sh` tests the visual format parser and needs a clang that
+links Foundation with ARC and blocks. A Linux pass covers the engine and the parser,
+not UIKit behaviour.
+
+`run-bridge-typecheck.sh TOOLCHAIN SDK MODULE_CACHE` typechecks the UIKit bridge as an
+overlay, plus a client, with a stock Swift 5.10 toolchain on either host.
 
 Optional armv7 overlay check (what the integrated build compiles). Pass the
 patched frontend, SDK and prepared stage:
@@ -125,9 +138,7 @@ paths:
 
 - `create` / `anchorCreate`: runtime `NSLayoutConstraint` creation (template
   initializer and the anchor-based public shim).
-- `templateActive` / `extActive`: the platform `setActive:` setter and the public
-  `NSLayoutConstraint.isActive` shim, including sub-segments
-  (`extFirstItem`, `extTranslates`, `extModel`, `extDispatch`).
+- `templateActive`: the runtime `NSLayoutConstraint` class's `setActive:` setter.
 - `hookAdd`/`hookRemove`: injected `UIView addConstraint:`/`removeConstraint:` hooks.
 - `legacyAdd`/`legacyRemove`/`legacyStorage`: engine-side storage and dirty marking.
 - `invalidation`: native `superview.setNeedsLayout()` time (now one per container

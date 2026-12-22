@@ -8,8 +8,6 @@ public func _uicLegacyInitializeAutoLayout() {
     UICInstallConstraintClassMethods()
 }
 
-private var _uicActiveConstraintKey: UInt8 = 0
-
 /// The view UIKit would install `constraint` on: the closest common ancestor of
 /// the two items (or the first item for a single-item constraint).
 ///
@@ -27,12 +25,16 @@ private func _uicConstraintOwner(_ constraint: NSLayoutConstraint) -> UIView? {
     return nil
 }
 
+/// Built once: activation runs for every constraint of every cell an app creates.
+private enum ActivationSelector {
+    static let isActive = NSSelectorFromString("isActive")
+    static let setActive = NSSelectorFromString("setActive:")
+}
+
 // `NSLayoutConstraint` is the public type throughout. On iOS 5 the class is
 // registered by the runtime bridge (NativeAPIBridge.swift) and the instances app
-// code holds are genuine instances of that class; `legacyLayoutModel(for:)`
-// recovers the engine model behind one. On iOS 6+ the class is UIKit's own, no
-// instance carries a model, and every entry point dispatches to UIKit by
-// selector.
+// code holds are genuine instances of that class. On iOS 6+ the class is UIKit's
+// own. Either way every entry point dispatches by selector.
 //
 // The members are deliberately not `@MainActor` (see LegacyAutoLayoutIOS5.swift).
 public extension NSLayoutConstraint {
@@ -42,32 +44,22 @@ public extension NSLayoutConstraint {
     @_disfavoredOverload
     var isActive: Bool {
         get {
-            if legacyLayoutModel(for: self) == nil {
-                let selector = NSSelectorFromString("isActive")
-                if let method = class_getInstanceMethod(type(of: self), selector) {
-                    typealias Getter = @convention(c) (AnyObject, Selector) -> Bool
-                    return unsafeBitCast(method_getImplementation(method), to: Getter.self)(self, selector)
-                }
+            // UIKit from iOS 8 and the runtime class on iOS 5 implement the property.
+            let selector = ActivationSelector.isActive
+            if let method = class_getInstanceMethod(type(of: self), selector) {
+                typealias Getter = @convention(c) (AnyObject, Selector) -> Bool
+                return unsafeBitCast(method_getImplementation(method), to: Getter.self)(self, selector)
             }
-            return (objc_getAssociatedObject(self, &_uicActiveConstraintKey) as? NSNumber)?.boolValue ?? false
+            // iOS 6/7: active means installed, on the first item or anything above it.
+            var candidate = firstItem as? UIView
+            while let view = candidate {
+                if view.constraints.contains(where: { $0 === self }) { return true }
+                candidate = view.superview
+            }
+            return false
         }
         set {
-            if legacyLayoutModel(for: self) != nil {
-                // iOS 5: the instance is the runtime bridge's object. Activate it
-                // through the ordinary UIView constraint API, exactly as UIKit
-                // does, so `view.constraints` lists this same object and
-                // deactivation removes it again.
-                if let owner = _uicConstraintOwner(self) {
-                    if newValue { owner.addConstraint(self) } else { owner.removeConstraint(self) }
-                } else if newValue {
-                    preconditionFailure("Cannot activate constraint without a common ancestor")
-                }
-                objc_setAssociatedObject(self, &_uicActiveConstraintKey, NSNumber(value: newValue), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-                return
-            }
-
-            // iOS 8+: UIKit owns activation.
-            let selector = NSSelectorFromString("setActive:")
+            let selector = ActivationSelector.setActive
             if let method = class_getInstanceMethod(type(of: self), selector) {
                 typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
                 unsafeBitCast(method_getImplementation(method), to: Setter.self)(self, selector, newValue)
@@ -76,9 +68,8 @@ public extension NSLayoutConstraint {
                 let ownerSelector = NSSelectorFromString(newValue ? "addConstraint:" : "removeConstraint:")
                 _ = owner.perform(ownerSelector, with: self)
             } else if newValue {
-                preconditionFailure("Cannot activate constraint without a common ancestor")
+                NSException(name: .genericException, reason: "Unable to activate constraint \(self) because its items have no common ancestor.  Does the constraint reference items in different view hierarchies?  That's illegal.", userInfo: nil).raise()
             }
-            objc_setAssociatedObject(self, &_uicActiveConstraintKey, NSNumber(value: newValue), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
     }
 

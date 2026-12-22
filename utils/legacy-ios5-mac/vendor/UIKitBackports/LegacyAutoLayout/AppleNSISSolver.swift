@@ -167,7 +167,7 @@ internal final class AppleNSISSolver: LegacyLinearSolver {
             }
         }
         guard added != 0 else {
-            f_remove(engine, marker)
+            _ = f_remove(engine, marker)
             if !AppleNSISSolver.reportedFailure {
                 AppleNSISSolver.reportedFailure = true
                 FileHandle.standardError.write(Data("NSIS: add rejected terms=\(vars.count) const=\(expression.constant) strength=\(constraint.strength)\n".utf8))

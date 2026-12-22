@@ -165,6 +165,12 @@ final class RRLayoutConstraint: NSObject {
     /// An optional identifier for debugging. Settable, like Apple's.
     var identifier: String?
 
+    /// `-[NSLayoutConstraint shouldBeArchived]` (iOS 6).
+    var shouldBeArchived = false
+
+    /// The item whose constraint list holds this constraint, i.e. what `NSLayoutConstraint.isActive` reports.
+    weak var installedOn: AnyObject?
+
     private var _isActive: Bool = false
 
     // MARK: Init
@@ -220,24 +226,6 @@ final class RRLayoutConstraint: NSObject {
                   constant: constant)
     }
 
-    /// Backport of `+[NSLayoutConstraint constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:]`,
-    /// as declared by RRAutoLayout.
-    class func constraint(item: Any?,
-                                 attribute: RRLayoutAttribute,
-                                 relatedBy: RRLayoutRelation,
-                                 toItem: Any?,
-                                 attribute secondAttribute: RRLayoutAttribute,
-                                 multiplier: CGFloat,
-                                 constant: CGFloat) -> RRLayoutConstraint {
-        return RRLayoutConstraint(item: item,
-                                  attribute: attribute,
-                                  relatedBy: relatedBy,
-                                  toItem: toItem,
-                                  attribute: secondAttribute,
-                                  multiplier: multiplier,
-                                  constant: constant)
-    }
-
     // MARK: Validation
 
     /// Returns `nil` when the attribute/attribute combination is legal, or the
@@ -254,8 +242,8 @@ final class RRLayoutConstraint: NSObject {
     ///   family: `left`/`right` pair with each other and with `centerX`,
     ///   `leading`/`trailing` pair with each other and with `centerX`, but
     ///   `leading`/`trailing` cannot pair with `left`/`right`;
-    /// * vertical location attributes (`top`, `bottom`, `centerY`, `baseline`)
-    ///   pair among themselves; `firstBaseline` only pairs with `firstBaseline`;
+    /// * vertical location attributes (`top`, `bottom`, `centerY`, both baselines) pair among themselves;
+    /// * a margin attribute follows the rules of the edge or center it insets;
     /// * size attributes pair with size attributes in any combination
     ///   (`width`/`height`, so aspect-ratio constraints are legal);
     /// * horizontal and vertical attributes cannot be paired.
@@ -300,10 +288,8 @@ final class RRLayoutConstraint: NSObject {
         guard let firstAxis = first.axis, let secondAxis = second.axis, firstAxis == secondAxis else {
             return false
         }
-        if firstAxis == .horizontal {
-            return RRLayoutConstraint.isLegalHorizontalPairing(first: first, second: second)
-        }
-        return RRLayoutConstraint.isLegalVerticalPairing(first: first, second: second)
+        return firstAxis == .vertical
+            || isLegalHorizontalPairing(first: first.ignoringMargins, second: second.ignoringMargins)
     }
 
     private class func isLegalHorizontalPairing(first: RRLayoutAttribute,
@@ -312,26 +298,8 @@ final class RRLayoutConstraint: NSObject {
         if first == .centerX || second == .centerX {
             return true
         }
-        let absolute: Set<RRLayoutAttribute> = [.left, .right]
-        let directional: Set<RRLayoutAttribute> = [.leading, .trailing]
-        if absolute.contains(first) && absolute.contains(second) {
-            return true
-        }
-        if directional.contains(first) && directional.contains(second) {
-            return true
-        }
         // leading/trailing may not be paired with left/right.
-        return false
-    }
-
-    private class func isLegalVerticalPairing(first: RRLayoutAttribute,
-                                              second: RRLayoutAttribute) -> Bool {
-        // firstBaseline (iOS 8+) is only legal against firstBaseline.
-        if first == .firstBaseline || second == .firstBaseline {
-            return first == second
-        }
-        // top, bottom, centerY and baseline (lastBaseline) pair among themselves.
-        return true
+        return first.isDirectional == second.isDirectional
     }
 
     // MARK: Configuration
@@ -368,12 +336,10 @@ final class RRLayoutConstraint: NSObject {
 
     // MARK: Activation
 
-    /// The legacy engine's activation flag. Defaults to `false`.
+    /// Registers the constraint with the engine's active-constraint registry, for constraints no view owns.
     ///
-    /// This is the engine-facing activation API (`legacyActivate`/`legacyDeactivate`): it registers
-    /// the constraint with the engine's active-constraint registry. The Apple-compatible public
-    /// `isActive`/`activate(_:)`/`deactivate(_:)` backport lives in
-    /// `UIKitCompatKit/NSLayoutConstraint.swift` and, below iOS 6, operates on this class.
+    /// `NSLayoutConstraint.isActive` does not use this: the bridge installs the constraint on the closest common
+    /// ancestor, like UIKit, and reports `installedOn`.
     var legacyIsActive: Bool {
         get {
             return _isActive
@@ -391,20 +357,6 @@ final class RRLayoutConstraint: NSObject {
             } else {
                 LegacyActiveConstraintRegistry.shared.unregister(self)
             }
-        }
-    }
-
-    /// Engine-facing activation (see `legacyIsActive`).
-    class func legacyActivate(_ constraints: [RRLayoutConstraint]) {
-        for constraint in constraints {
-            constraint.legacyIsActive = true
-        }
-    }
-
-    /// Engine-facing deactivation (see `legacyIsActive`).
-    class func legacyDeactivate(_ constraints: [RRLayoutConstraint]) {
-        for constraint in constraints {
-            constraint.legacyIsActive = false
         }
     }
 

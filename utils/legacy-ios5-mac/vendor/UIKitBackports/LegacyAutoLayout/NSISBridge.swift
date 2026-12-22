@@ -110,7 +110,7 @@ internal enum LegacyNSISBackend {
               let expr = nsis_expr_new() else { return nil }
         defer { nsis_var_free(x) }
         nsis_expr_add_term(expr, x, 1)
-        nsis_expr_add_constant(expr, -5)
+        _ = nsis_expr_add_constant(expr, -5)
         nsis_expr_add_term(expr, marker, 1)
         guard nsis_engine_try_add_constraint(engine, marker, expr, 0, nil) else {
             nsis_expr_free(expr)

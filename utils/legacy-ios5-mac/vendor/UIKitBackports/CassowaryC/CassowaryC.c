@@ -328,7 +328,7 @@ static void substituteAll(CSolver *s, int symId, const Row *row) {
         IntList *l = &s->rowsBySymbol[symId];
         int n = l->n;
         int *copy = (int *)malloc((size_t)(n ? n : 1) * sizeof(int));
-        memcpy(copy, l->items, (size_t)n * sizeof(int));
+        if (n) memcpy(copy, l->items, (size_t)n * sizeof(int));   // an empty list has no storage
         for (int k = 0; k < n; k++) {
             int bid = copy[k];
             Row *stored = basicRow(s, bid);
@@ -578,14 +578,16 @@ static void lightRestore(CSolver *s, Light l) {
 static void snapTake(CSolver *s, Snap *sn) {
     sn->rowsCap = s->basicRowsCap; sn->rows = (Row **)malloc((size_t)(sn->rowsCap ? sn->rowsCap : 1) * sizeof(Row *));
     for (int i = 0; i < s->basicRowsCap; i++) { sn->rows[i] = s->basicRows[i]; if (sn->rows[i]) sn->rows[i]->refs++; }
-    sn->basicN = s->basicN; sn->basic = (Sym *)malloc((size_t)(s->basicN ? s->basicN : 1) * sizeof(Sym)); memcpy(sn->basic, s->basicSymbols, (size_t)s->basicN * sizeof(Sym));
-    sn->infN = s->infeasible.n; sn->inf = (Sym *)malloc((size_t)(s->infeasible.n ? s->infeasible.n : 1) * sizeof(Sym)); memcpy(sn->inf, s->infeasible.items, (size_t)s->infeasible.n * sizeof(Sym));
+    sn->basicN = s->basicN; sn->basic = (Sym *)malloc((size_t)(s->basicN ? s->basicN : 1) * sizeof(Sym));
+    if (s->basicN) memcpy(sn->basic, s->basicSymbols, (size_t)s->basicN * sizeof(Sym));
+    sn->infN = s->infeasible.n; sn->inf = (Sym *)malloc((size_t)(s->infeasible.n ? s->infeasible.n : 1) * sizeof(Sym));
+    if (s->infeasible.n) memcpy(sn->inf, s->infeasible.items, (size_t)s->infeasible.n * sizeof(Sym));
     sn->objective = s->objective; sn->objective->refs++;
 }
 static void snapRestore(CSolver *s, Snap *sn) {
     for (int i = 0; i < s->basicRowsCap; i++) { rowFree(s->basicRows[i]); s->basicRows[i] = NULL; }
     for (int i = 0; i < sn->rowsCap && i < s->basicRowsCap; i++) { s->basicRows[i] = sn->rows[i]; sn->rows[i] = NULL; }
-    memcpy(s->basicSymbols, sn->basic, (size_t)sn->basicN * sizeof(Sym)); s->basicN = sn->basicN;
+    if (sn->basicN) memcpy(s->basicSymbols, sn->basic, (size_t)sn->basicN * sizeof(Sym)); s->basicN = sn->basicN;
     s->infeasible.n = 0; for (int i = 0; i < sn->infN; i++) slPush(&s->infeasible, sn->inf[i]);
     rowFree(s->objective); s->objective = sn->objective; sn->objective = NULL;
     rowFree(s->artificial); s->artificial = NULL;

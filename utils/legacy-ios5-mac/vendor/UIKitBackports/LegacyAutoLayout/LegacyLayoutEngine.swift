@@ -59,47 +59,6 @@ enum RRLayoutDirection: Hashable {
     case rightToLeft
 }
 
-/// A solved frame in terms of the attributes Auto Layout exposed.
-///
-/// All values are physical (not direction-relative): `leading` is the minimum X
-/// and `trailing` the maximum X regardless of the engine direction, matching the
-/// `CGRect` the frame is written back as. Kept for tests/debugging; the frame in
-/// `LegacyLayoutResult.frames` is authoritative.
-struct LegacyResolvedFrame {
-    var leading: CGFloat
-    var trailing: CGFloat
-    var top: CGFloat
-    var bottom: CGFloat
-    var width: CGFloat
-    var height: CGFloat
-    var centerX: CGFloat
-    var centerY: CGFloat
-    var firstBaseline: CGFloat
-    var lastBaseline: CGFloat
-
-    init(leading: CGFloat,
-                trailing: CGFloat,
-                top: CGFloat,
-                bottom: CGFloat,
-                width: CGFloat,
-                height: CGFloat,
-                centerX: CGFloat,
-                centerY: CGFloat,
-                firstBaseline: CGFloat,
-                lastBaseline: CGFloat) {
-        self.leading = leading
-        self.trailing = trailing
-        self.top = top
-        self.bottom = bottom
-        self.width = width
-        self.height = height
-        self.centerX = centerX
-        self.centerY = centerY
-        self.firstBaseline = firstBaseline
-        self.lastBaseline = lastBaseline
-    }
-}
-
 /// The result of one layout pass.
 struct LegacyLayoutResult {
 
@@ -115,15 +74,10 @@ struct LegacyLayoutResult {
     /// priority fight are *not* broken -- they are simply not satisfied.
     var brokenConstraints: [RRLayoutConstraint]
 
-    /// Last solved value per item, for debugging/tests. Frames agree with these.
-    var resolvedAttributes: [ObjectIdentifier: LegacyResolvedFrame]
-
     init(frames: [ObjectIdentifier: CGRect] = [:],
-                brokenConstraints: [RRLayoutConstraint] = [],
-                resolvedAttributes: [ObjectIdentifier: LegacyResolvedFrame] = [:]) {
+         brokenConstraints: [RRLayoutConstraint] = []) {
         self.frames = frames
         self.brokenConstraints = brokenConstraints
-        self.resolvedAttributes = resolvedAttributes
     }
 }
 
@@ -141,7 +95,7 @@ struct LegacyLayoutResult {
 ///
 /// Coordinate space: it solves internally in the root's local coordinate space,
 /// but every `CGRect` it writes through `layoutSetFrame` -- and every frame in
-/// `LegacyLayoutResult.frames`/`resolvedAttributes` -- is in the item's
+/// `LegacyLayoutResult.frames` -- is in the item's
 /// *superitem* coordinate space, exactly like `UIView.frame`. The root's frame is
 /// returned unchanged.
 ///

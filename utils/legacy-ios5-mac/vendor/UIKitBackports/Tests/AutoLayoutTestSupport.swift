@@ -44,8 +44,15 @@ final class FakeItem: LegacyLayoutItem {
     var compressionY: Float = 750 {
         didSet { LegacyLayoutMutation.bump() }
     }
-    var firstBaselineOffset: CGFloat?
-    var lastBaselineOffset: CGFloat?
+    var firstBaselineOffset: CGFloat? {
+        didSet { LegacyLayoutMutation.bump() }
+    }
+    var lastBaselineOffset: CGFloat? {
+        didSet { LegacyLayoutMutation.bump() }
+    }
+    var margins = LegacyLayoutMargins.standard {
+        didSet { LegacyLayoutMutation.bump() }
+    }
     private var suppressesMutationBump = false
     let label: String
 
@@ -77,6 +84,7 @@ final class FakeItem: LegacyLayoutItem {
     }
     var layoutFirstBaselineOffsetFromTop: CGFloat? { firstBaselineOffset }
     var layoutLastBaselineOffsetFromBottom: CGFloat? { lastBaselineOffset }
+    var layoutMarginInsets: LegacyLayoutMargins { margins }
 }
 
 /// Builds a constraint with the common multiplier-1 form.

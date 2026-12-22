@@ -18,9 +18,8 @@
 //    * subview insertion/removal (reparenting),
 //    * bounds/center/transform changes that participate in the constraint graph.
 //
-//  The engine's own frame write-back and the internal autoresizing-diagnostic
-//  constraint construction are suppressed so a pass does not invalidate its own
-//  result.
+//  The engine's own frame write-back does not bump it (the geometry hooks ignore
+//  writes made during a pass), so a pass does not invalidate its own result.
 //
 //  Main-thread only, like the rest of the bridge. The counter is deliberately a
 //  process-wide conservative signal: a mutation on one root makes the other
@@ -32,7 +31,6 @@ import Foundation
 internal enum LegacyLayoutMutation {
 
     private static var value: Int = 0
-    private static var suppressionDepth = 0
 
     /// The current mutation generation.
     internal static var generation: Int { value }
@@ -50,25 +48,15 @@ internal enum LegacyLayoutMutation {
 
     /// Records a mutation that can affect a constraint system.
     internal static func bump() {
-        guard suppressionDepth == 0 else { return }
         value &+= 1
-    }
-
-    /// Runs `body` without bumping the generation. Used for engine-owned work
-    /// that constructs/updates constraints internally (autoresizing diagnostics)
-    /// or writes frames back.
-    @discardableResult
-    internal static func withSuppressed<T>(_ body: () -> T) -> T {
-        suppressionDepth += 1
-        defer { suppressionDepth -= 1 }
-        return body()
     }
 }
 
-
+#if canImport(ObjectiveC)   // absent in the Linux host suites
 /// Objective-C view of the constraint-system mutation generation, so containers (OAStackView) can skip re-deriving
 /// facts about the constraint graph on layout passes where no constraint was added, removed or changed anywhere.
 @objc(UICLegacyConstraintGeneration)
 internal final class UICLegacyConstraintGeneration: NSObject {
     @objc(current) internal static func current() -> Int { LegacyLayoutMutation.constraintGeneration }
 }
+#endif

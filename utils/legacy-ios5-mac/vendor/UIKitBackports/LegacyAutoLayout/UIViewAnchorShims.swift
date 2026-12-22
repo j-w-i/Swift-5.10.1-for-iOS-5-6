@@ -50,6 +50,11 @@ private func legacyAnchorConstraint(item: AnyObject?,
     preconditionFailure("The iOS 5 Auto Layout bridge could not create NSLayoutConstraint.")
 }
 
+extension NSLayoutConstraint.Attribute {
+    /// `.firstBaseline` by value: the SDK's case is iOS 8, but the iOS 5 engine implements it.
+    static var legacyFirstBaseline: NSLayoutConstraint.Attribute { NSLayoutConstraint.Attribute(rawValue: 12)! }
+}
+
 /// Expressive anchor backport type, providing the fluid iOS 9+ constraint API on
 /// the systems whose UIKit lacks anchors. It is returned by the anchor
 /// properties below; it is not a UIKit class.
@@ -123,6 +128,8 @@ public extension UIView {
     var centerYAnchor: Anchor { Anchor(item: self, attribute: .centerY) }
     var leftAnchor: Anchor { Anchor(item: self, attribute: .left) }
     var rightAnchor: Anchor { Anchor(item: self, attribute: .right) }
+    var firstBaselineAnchor: Anchor { Anchor(item: self, attribute: .legacyFirstBaseline) }
+    var lastBaselineAnchor: Anchor { Anchor(item: self, attribute: .lastBaseline) }
 }
 
 #endif

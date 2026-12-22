@@ -42,7 +42,6 @@ private enum LegacyAutoLayoutDefaults {
         width: LegacyLayoutMetrics.noIntrinsicMetric,
         height: LegacyLayoutMetrics.noIntrinsicMetric
     )
-    static let baselineOffset: CGFloat = 0
 }
 
 /// Drops the captured autoresizing reference so the next layout pass re-captures the current geometry.
@@ -106,17 +105,10 @@ extension UIView {
             state.constraintsSorted = false
             LegacyLayoutMutation.bumpConstraints()
         }
+        constraint.installedOn = self
         // Constraint changes can change the solved geometry; force a fresh autoresizing capture.
         state.autoresizingReference = nil
         legacyMarkNeedsConstraintsUpdate(state)
-    }
-
-    /// Adds several constraints through `legacyAddConstraint(_:)`.
-    func legacyAddConstraints(_ constraints: [RRLayoutConstraint]) {
-        LegacyAutoLayout.ensureInstalled()
-        for constraint in constraints {
-            legacyAddConstraint(constraint)
-        }
     }
 
     /// Removes `constraint` from this view's legacy storage (identity comparison, like UIKit).
@@ -128,15 +120,36 @@ extension UIView {
             return
         }
         state.constraints.remove(at: index)
+        if constraint.installedOn === self { constraint.installedOn = nil }
         LegacyLayoutMutation.bumpConstraints()
         state.autoresizingReference = nil
         legacyMarkNeedsConstraintsUpdate(state)
     }
 
-    /// Removes several constraints through `legacyRemoveConstraint(_:)`.
-    func legacyRemoveConstraints(_ constraints: [RRLayoutConstraint]) {
-        for constraint in constraints {
-            legacyRemoveConstraint(constraint)
+    /// Drops the constraints this view and its ancestors hold on `subtree`, which is leaving this view. UIKit does the
+    /// same ("removes any constraints that refer to the view you are removing, or that refer to any view in the
+    /// subtree"), so a view that is added back starts without them.
+    ///
+    /// Runs for every removed subview, so it only reads state that exists and skips an owner that is deallocating.
+    internal func legacyRemoveConstraints(referringInto subtree: UIView) {
+        var ancestor: UIView? = self
+        while let owner = ancestor {
+            // A collection or table view positions its cells itself, so nothing from here up can constrain what is
+            // inside one, and cells come and go while scrolling.
+            if LegacyCollectionViewClass.isCollectionView(owner) || owner is UITableView { return }
+            ancestor = owner.superview
+            guard let state = LegacyViewState.existing(of: owner), !state.constraints.isEmpty else { continue }
+            let leaving = state.constraints.removeAll(referringInto: subtree)
+            guard !leaving.isEmpty else { continue }
+            let identifiers = Set(leaving.map { ObjectIdentifier($0) })
+            for constraint in leaving where constraint.installedOn === owner { constraint.installedOn = nil }
+            if var objects = objc_getAssociatedObject(owner, &nativeConstraintOwnersKey) as? [AnyObject] {
+                objects.removeAll { object in legacyModel(for: object).map { identifiers.contains(ObjectIdentifier($0)) } ?? false }
+                objc_setAssociatedObject(owner, &nativeConstraintOwnersKey, objects, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            }
+            state.autoresizingReference = nil
+            LegacyLayoutMutation.bumpConstraints()
+            owner.legacySetNeedsUpdateConstraints()
         }
     }
 
@@ -299,35 +312,30 @@ extension UIView {
 
     // MARK: Baselines
 
-    /// Backport of `firstBaselineOffsetFromTop` (default `0`).
+    /// The distances from the view's top edge to its first baseline and from its last baseline to its bottom edge.
     ///
-    /// The value is stored unconditionally, but the `LegacyLayoutItem` conformance reports a baseline
-    /// only once a caller has explicitly set one: a plain `UIView` has no cross-view baseline
-    /// participation, so "unset" maps to the protocol's `nil` ("no baseline support"), which keeps the
-    /// engine from inventing baseline equations for every view.
-    var legacyFirstBaselineOffsetFromTop: CGFloat {
-        get {
-            LegacyViewState.existing(of: self)?.firstBaselineOffsetFromTop
-                ?? LegacyAutoLayoutDefaults.baselineOffset
+    /// Text sits at its font's metrics: at the edges of a label, vertically centred in a button or text field. Auto
+    /// Layout uses the top and bottom edges of a view that has no baseline.
+    private var legacyBaselineOffsets: (first: CGFloat, last: CGFloat) {
+        let font: UIFont?
+        var inset: CGFloat = 0
+        if let label = self as? UILabel {
+            font = label.font
+        } else {
+            font = (self as? UIButton)?.titleLabel?.font ?? (self as? UITextField)?.font
+            if let font = font { inset = max(0, (legacyIntrinsicContentSize.height - font.lineHeight) / 2) }
         }
-        set {
-            legacyMutableState(self).firstBaselineOffsetFromTop = newValue
-            LegacyLayoutMutation.bump()
-            legacySetNeedsUpdateConstraints()
-        }
+        guard let metrics = font else { return (0, 0) }
+        return (inset + metrics.ascender, inset + abs(metrics.descender))
     }
 
-    /// Backport of `lastBaselineOffsetFromBottom` (default `0`).
-    var legacyLastBaselineOffsetFromBottom: CGFloat {
-        get {
-            LegacyViewState.existing(of: self)?.lastBaselineOffsetFromBottom
-                ?? LegacyAutoLayoutDefaults.baselineOffset
-        }
-        set {
-            legacyMutableState(self).lastBaselineOffsetFromBottom = newValue
-            LegacyLayoutMutation.bump()
-            legacySetNeedsUpdateConstraints()
-        }
+    /// The view's `layoutMargins`, which on iOS 5 come from the backport's Objective-C half.
+    internal var legacyLayoutMargins: LegacyLayoutMargins {
+        guard LegacyMarginsGetter.isAvailable,
+              let implementation = class_getMethodImplementation(type(of: self), LegacyMarginsGetter.selector)
+        else { return .standard }
+        let insets = unsafeBitCast(implementation, to: LegacyMarginsGetter.Getter.self)(self, LegacyMarginsGetter.selector)
+        return LegacyLayoutMargins(top: insets.top, left: insets.left, bottom: insets.bottom, right: insets.right)
     }
 
     // MARK: Layout / constraint-update driving
@@ -441,13 +449,6 @@ extension UIView {
         for child in start.subviews { deliver(child) }
     }
 
-    /// Marks this view as needing a layout pass (backport of `setNeedsLayout`).
-    func legacySetNeedsLayout() {
-        LegacyAutoLayout.ensureInstalled()
-        legacyMutableState(self).needsLayout = true
-        legacySetNeedsUpdateConstraints()
-    }
-
     /// Marks this view (and its container) as needing a constraint update.
     func legacySetNeedsUpdateConstraints() {
         LegacyAutoLayout.ensureInstalled()
@@ -532,48 +533,11 @@ extension UIView {
 
     // MARK: Internal bridge hooks (used by LegacyAutoLayoutSwizzling)
 
-    /// The body of the backported `-updateConstraints`, mirroring RRAutoLayout's split into a content
-    /// size hook and an autoresizing-translation hook. Subclasses cannot override this in Swift (no
-    /// ObjC category override), so it is an internal, documented extension point rather than a method
-    /// that apps are expected to override.
+    /// The body of the backported `-[UIView updateConstraints]`. Intrinsic sizes and autoresizing masks are read by
+    /// the engine itself, so all that is left is to consume this view's pending callback, as native iOS 6 does.
     internal func legacyUpdateConstraints() {
-        legacyUpdateContentSizeConstraints()
-        legacyUpdateAutoresizingConstraints()
-        // A public direct update consumes this view's pending callback too, not
-        // only an update dispatched by the recursive walker. Native iOS 6 marks
-        // the view clean in the base method. Keep subtree traversal dirty here:
-        // a descendant may still need its own callback after this direct call.
+        // Keep subtree traversal dirty: a descendant may still need its own callback after a direct call.
         legacyMutableState(self).needsConstraintUpdateCallback = false
-    }
-
-    /// Content-size hook (the equivalent of RRAutoLayout's `rr_updateContentSizeConstraints`).
-    ///
-    /// Intrinsic sizes are exposed to the engine through `layoutIntrinsicContentSize` and the hugging/
-    /// compression priorities, so no extra constraints are materialised here; the hook exists so the
-    /// swizzled `-updateConstraints` call flow is structurally identical to the upstream backport.
-    internal func legacyUpdateContentSizeConstraints() {}
-
-    /// Autoresizing hook (the equivalent of RRAutoLayout's `rr_updateAutoresizingConstraints`).
-    ///
-    /// The real `NSAutoresizingMaskLayoutConstraint` equations are generated by the engine from the
-    /// item's mask plus the captured `layoutAutoresizingReference` (docs §5.3 / semantics §3.1); the
-    /// bridge only stores that reference (see the `LegacyLayoutItem` conformance below). This hook keeps
-    /// the small RRAutoLayout-compatible constraint form in dedicated storage (never mixed into
-    /// `legacyConstraints`, which must stay the user-owned list) for the nib/ObjC `addConstraint:`
-    /// flow and for tests; it does not feed the engine.
-    internal func legacyUpdateAutoresizingConstraints() {
-        let translated: [RRLayoutConstraint] = LegacyLayoutMutation.withSuppressed {
-            if legacyTranslatesAutoresizingMaskIntoConstraints {
-                return LegacyAutoLayoutAutoresizing.framePinningConstraints(for: self)
-            }
-            return []
-        }
-        legacyMutableState(self).translatedAutoresizingConstraints = translated
-    }
-
-    /// The constraints the bridge generated from the autoresizing mask/frame (internal diagnostics).
-    internal var legacyTranslatedAutoresizingConstraints: [RRLayoutConstraint] {
-        LegacyViewState.existing(of: self)?.translatedAutoresizingConstraints ?? []
     }
 
     /// Whether a geometry change on this view can affect the legacy constraint graph.
@@ -676,17 +640,6 @@ extension UIView {
     /// Whether this view's backported `constraintsAreClean` flag is clear (internal, for tests).
     internal var legacyConstraintsAreDirty: Bool {
         !(LegacyViewState.existing(of: self)?.constraintsAreClean ?? false)
-    }
-
-    /// RRAutoLayout's `rr_informContainerThatSubviewsNeedUpdateConstraints`: constraint changes on a
-    /// subview must schedule a layout of the container, not of the subview in isolation.
-    internal func legacyInformContainerThatSubviewsNeedUpdateConstraints() {
-        guard let superview = superview else { return }
-        let state = legacyMutableState(self)
-        guard !state.containerInvalidated else { return }
-        state.containerInvalidated = true
-        LegacyAutoLayoutRuntime.containerLayoutInvalidationCount += 1
-        superview.setNeedsLayout()
     }
 }
 
@@ -853,14 +806,24 @@ extension UIView: LegacyLayoutItem {
     }
 
     var layoutFirstBaselineOffsetFromTop: CGFloat? {
-        LegacyViewState.existing(of: self)?.firstBaselineOffsetFromTop
+        legacyBaselineOffsets.first
     }
 
     var layoutLastBaselineOffsetFromBottom: CGFloat? {
-        LegacyViewState.existing(of: self)?.lastBaselineOffsetFromBottom
+        legacyBaselineOffsets.last
     }
+
+    var layoutMarginInsets: LegacyLayoutMargins { legacyLayoutMargins }
 }
 
+
+/// Read by every margin constraint on every solver pass, so the selector and its presence are looked up once.
+@MainActor
+private enum LegacyMarginsGetter {
+    typealias Getter = @convention(c) (AnyObject, Selector) -> UIEdgeInsets
+    static let selector = NSSelectorFromString("layoutMargins")
+    static let isAvailable = class_getInstanceMethod(UIView.self, selector) != nil
+}
 
 /// Detects the collection view backport without linking against it (the runtime is a separate archive).
 @MainActor

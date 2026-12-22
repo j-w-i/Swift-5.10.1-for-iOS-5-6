@@ -15,7 +15,7 @@ import UIKit
 import ObjectiveC
 
 private var layoutGuidesKey: UInt8 = 0
-private var guideLayoutFrameKey: UInt8 = 0
+private var layoutMarginsGuideKey: UInt8 = 0
 
 /// Native NSLayoutConstraint accepts only views and native guides, so the Objective-C factory shim
 /// asks this helper to turn a backport guide into its proxy view before calling UIKit.
@@ -52,8 +52,7 @@ public final class UILayoutGuide {
         }
     }
 
-    /// iOS 9 API kept for source compatibility; the backport has no identifier
-    /// semantics beyond the debug description.
+    /// For debugging, as in UIKit.
     public var identifier: String?
 
     fileprivate func attach(to view: UIView) {
@@ -91,6 +90,7 @@ public extension UIView {
     func addLayoutGuide(_ guide: UILayoutGuide) {
         var current = layoutGuides
         guard !current.contains(where: { $0 === guide }) else { return }
+        guide.owningView?.removeLayoutGuide(guide)      // a guide has one owner
         guide.attach(to: self)
         current.append(guide)
         objc_setAssociatedObject(self, &layoutGuidesKey, current, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -98,6 +98,7 @@ public extension UIView {
     }
 
     func removeLayoutGuide(_ guide: UILayoutGuide) {
+        guard guide.owningView === self else { return }
         var current = layoutGuides
         current.removeAll { $0 === guide }
         objc_setAssociatedObject(self, &layoutGuidesKey, current, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -111,21 +112,31 @@ public extension UIView {
         }
         let guide = UILayoutGuide()
         addLayoutGuide(guide)
-        // Pin the guide to the owning view's layout margins. `layoutMargins` is an iOS 8 API, so it must be
-        // availability-checked here: the legacy slice compiles with availability lowered to 5.0 and never
-        // takes the else branch, while an armv7s/arm64 slice built at an iOS 7 floor uses the default insets.
-        let insets: UIEdgeInsets
-        if #available(iOS 8.0, *) {
-            insets = layoutMargins
+        // The margin attributes keep the guide on `layoutMargins` when those change. The iOS 5 engine and UIKit
+        // from iOS 8 have them; iOS 6 and 7 get the current insets as constants.
+        let hasMarginAttributes: Bool
+        if #available(iOS 8.0, *) { hasMarginAttributes = true }
+        else if #available(iOS 6.0, *) { hasMarginAttributes = false }
+        else { hasMarginAttributes = true }
+        if hasMarginAttributes {
+            func margin(_ attribute: RRLayoutAttribute) -> Anchor {
+                Anchor(item: self, attribute: NSLayoutConstraint.Attribute(rawValue: attribute.rawValue)!)
+            }
+            NSLayoutConstraint.activate([
+                guide.topAnchor.constraint(equalTo: margin(.topMargin)),
+                guide.bottomAnchor.constraint(equalTo: margin(.bottomMargin)),
+                guide.leadingAnchor.constraint(equalTo: margin(.leadingMargin)),
+                guide.trailingAnchor.constraint(equalTo: margin(.trailingMargin))
+            ])
         } else {
-            insets = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+            let insets = legacyLayoutMargins
+            NSLayoutConstraint.activate([
+                guide.topAnchor.constraint(equalTo: topAnchor, constant: insets.top),
+                guide.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -insets.bottom),
+                guide.leftAnchor.constraint(equalTo: leftAnchor, constant: insets.left),
+                guide.rightAnchor.constraint(equalTo: rightAnchor, constant: -insets.right)
+            ])
         }
-        NSLayoutConstraint.activate([
-            guide.topAnchor.constraint(equalTo: topAnchor, constant: insets.top),
-            guide.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -insets.bottom),
-            guide.leadingAnchor.constraint(equalTo: leadingAnchor, constant: insets.left),
-            guide.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -insets.right)
-        ])
         objc_setAssociatedObject(self, &layoutMarginsGuideKey, guide, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return guide
     }
@@ -171,5 +182,4 @@ public extension UIView {
         return guide
     }
 }
-private var layoutMarginsGuideKey: UInt8 = 0
 #endif

@@ -46,12 +46,6 @@ internal final class LegacyViewState: NSObject {
     internal var contentCompressionResistancePriorityHorizontal: CGFloat?
     internal var contentCompressionResistancePriorityVertical: CGFloat?
 
-    internal var firstBaselineOffsetFromTop: CGFloat?
-    internal var lastBaselineOffsetFromBottom: CGFloat?
-
-    /// Constraint objects generated from the autoresizing mask (diagnostics only).
-    internal var translatedAutoresizingConstraints: [RRLayoutConstraint]?
-
     /// The geometry the engine last generated autoresizing constraints from.
     internal var autoresizingReference: LegacyAutoresizingReference?
 

@@ -330,10 +330,9 @@ func dynamic() {
         let grand = s.add(LayoutCounter(), to: child)
         if crossLevel && activated {
             // The modern API. Native installs an activated constraint on the nearest common ancestor. On
-            // iOS 5 the public `isActive` / `activate(_:)` (APIShims/NSLayoutConstraint.swift and the
-            // runtime bridge in NativeAPIBridge.swift) set the model's `legacyIsActive` and install it on
-            // its first view, which retains it; do exactly that here. (`legacyIsActive` alone is internal
-            // and only registers the constraint weakly, so an inline constraint would be freed at once.)
+            // iOS 5 the public API does the same; the engine also accepts any other installing view, and this
+            // installs on the first view, the case where nothing above the moved view holds the constraint.
+            // (`legacyIsActive` alone only registers the constraint weakly, so it would be freed at once.)
             if legacyMode {
                 let k = RRLayoutConstraint(item: grand, attribute: .left, relatedBy: .equal, toItem: s.root,
                                            attribute: .left, multiplier: 1, constant: 30)

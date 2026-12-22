@@ -112,10 +112,12 @@
 //  A baseline is a position attribute derived from the item's content, not from
 //  its geometry: `baseline = minY + layoutFirstBaselineOffsetFromTop` for the
 //  first baseline and `minY + height - layoutLastBaselineOffsetFromBottom` for the
-//  last one. The implicit equation is only added when the item provides an
-//  offset; an item without a baseline provider (plain `UIView`) makes baseline
-//  constraints unsupported, and those constraints are recorded as broken rather
-//  than being given an invented top/bottom value (spec §2.5).
+//  last one. UIView reports 0 for a view without text, so Auto Layout uses its
+//  top or bottom edge. A constraint on an item that reports no offset at all
+//  (`nil`) is unsupported and recorded as broken.
+//
+//  Margin attributes work the same way: the item's edge (or center) moved by its
+//  `layoutMargins`. Both offsets are part of a constraint's change signature.
 //
 //  Solved-vs-broken semantics (matching Auto Layout)
 //  -------------------------------------------------
@@ -257,8 +259,6 @@ internal final class LegacyLayoutSolver {
     private var itemIdentifiers: Set<ObjectIdentifier> = []
     private var itemOrder: [ObjectIdentifier] = []
     private var superitemIdentifiers: [ObjectIdentifier: ObjectIdentifier] = [:]
-    private var firstBaselineOffsets: [ObjectIdentifier: CGFloat] = [:]
-    private var lastBaselineOffsets: [ObjectIdentifier: CGFloat] = [:]
     private var variables: [ObjectIdentifier: ItemVariables] = [:]
     private var scrollContentSizes: [ObjectIdentifier: (width: Variable, height: Variable)] = [:]
     private var brokenConstraints: [RRLayoutConstraint] = []
@@ -413,6 +413,8 @@ internal final class LegacyLayoutSolver {
         var multiplier: Double
         var constant: Double
         var priority: Float
+        /// What the item's baselines and layout margins contributed to the row (see `attributeOffset`).
+        var contentOffset: Double
     }
 
     private struct IntrinsicSignature: Equatable {
@@ -815,9 +817,6 @@ internal final class LegacyLayoutSolver {
         return false
     }
 
-    /// Whether this solver knows the current pass's structure (used by tests).
-    internal var canUpdateIncrementally: Bool { isInitialized }
-
     /// Symbols known to the tableau after the last pass.
     internal var tableauVariableCount: Int { solver.variableCount }
 
@@ -833,8 +832,6 @@ internal final class LegacyLayoutSolver {
         itemIdentifiers.removeAll(keepingCapacity: true)
         itemOrder.removeAll(keepingCapacity: true)
         superitemIdentifiers.removeAll(keepingCapacity: true)
-        firstBaselineOffsets.removeAll(keepingCapacity: true)
-        lastBaselineOffsets.removeAll(keepingCapacity: true)
         passConstraintCache = nil
         passSignatureCache.removeAll(keepingCapacity: true)
         rootStorage = nil
@@ -865,12 +862,6 @@ internal final class LegacyLayoutSolver {
             itemOrder.append(identifier)
             if let superitem = item.layoutSuperitem, visited.contains(ObjectIdentifier(superitem as AnyObject)) {
                 superitemIdentifiers[identifier] = ObjectIdentifier(superitem as AnyObject)
-            }
-            if finite(item.layoutFirstBaselineOffsetFromTop) != nil {
-                firstBaselineOffsets[identifier] = item.layoutFirstBaselineOffsetFromTop!
-            }
-            if finite(item.layoutLastBaselineOffsetFromBottom) != nil {
-                lastBaselineOffsets[identifier] = item.layoutLastBaselineOffsetFromBottom!
             }
             let subitems = item.layoutSubitems
             var index = subitems.count - 1
@@ -1454,8 +1445,6 @@ internal final class LegacyLayoutSolver {
             broken: true)
     }
 
-    /// Incremental user-constraint diff. Returns `false` when the solver could
-    /// not apply the change; the caller then rebuilds.
     /// Optional user rows deferred by `refreshRequiredUserConstraints` until stays and intrinsic rows are in, so an
     /// incremental pass installs rows in the same order as a full rebuild (required, stays, intrinsic, optional).
     private var pendingOptionalUserConstraints: [CompiledConstraint] = []
@@ -1483,11 +1472,8 @@ internal final class LegacyLayoutSolver {
         return ranked.sorted { $0.rank != $1.rank ? $0.rank > $1.rank : $0.index < $1.index }.map { $0.row }
     }
 
-    private func refreshUserConstraints() -> Bool {
-        guard refreshRequiredUserConstraints() else { return false }
-        return refreshIntrinsicAndOptionalConstraints()
-    }
-
+    /// Incremental user-constraint diff. Returns `false` when the solver could
+    /// not apply the change; the caller then rebuilds.
     private func refreshRequiredUserConstraints() -> Bool {
         pendingOptionalUserConstraints.removeAll(keepingCapacity: true)
         let constraints = collectConstraints()
@@ -1554,7 +1540,14 @@ internal final class LegacyLayoutSolver {
     }
 
     private func computeConstraintSignature(_ constraint: RRLayoutConstraint) -> ConstraintSignature {
-        ConstraintSignature(
+        let first = constraint.firstAttribute, second = constraint.secondAttribute
+        var offset = 0.0
+        if first.isContentDependent || second.isContentDependent {
+            // Infinity stands for a baseline the item does not have: the constraint is unsupported.
+            offset = (attributeOffset(first, of: constraint.firstItem) ?? .infinity)
+                - (attributeOffset(second, of: constraint.secondItem) ?? -.infinity) * Double(constraint.multiplier)
+        }
+        return ConstraintSignature(
             firstItem: constraint.firstItem.map { ObjectIdentifier($0 as AnyObject) },
             secondItem: constraint.secondItem.map { ObjectIdentifier($0 as AnyObject) },
             firstAttribute: constraint.firstAttribute.rawValue,
@@ -1562,7 +1555,33 @@ internal final class LegacyLayoutSolver {
             relation: constraint.relation.rawValue,
             multiplier: Double(constraint.multiplier),
             constant: Double(constraint.constant),
-            priority: constraint.priority)
+            priority: constraint.priority,
+            contentOffset: offset.isNaN ? .infinity : offset)
+    }
+
+    /// The distance from the edge or center an attribute is based on to the attribute itself, towards increasing
+    /// coordinates: 0 for plain geometry, `nil` for a baseline the item does not have.
+    private func attributeOffset(_ attribute: RRLayoutAttribute, of item: Any?) -> Double? {
+        guard attribute.isContentDependent else { return 0 }
+        guard let item = item as? LegacyLayoutItem else { return nil }
+        let offset: CGFloat?
+        switch attribute {
+        case .firstBaseline: offset = item.layoutFirstBaselineOffsetFromTop
+        case .lastBaseline: offset = item.layoutLastBaselineOffsetFromBottom.map { -$0 }
+        default:
+            let margins = item.layoutMarginInsets
+            switch attribute {
+            case .leftMargin: offset = margins.left
+            case .rightMargin: offset = -margins.right
+            case .leadingMargin: offset = direction == .leftToRight ? margins.left : -margins.right
+            case .trailingMargin: offset = direction == .leftToRight ? -margins.right : margins.left
+            case .topMargin: offset = margins.top
+            case .bottomMargin: offset = -margins.bottom
+            case .centerXWithinMargins: offset = (margins.left - margins.right) / 2
+            default: offset = (margins.top - margins.bottom) / 2
+            }
+        }
+        return finite(offset).map { Double($0) }
     }
 
     /// Removes solver rows. Returns `false` if the solver rejects a removal.
@@ -1707,7 +1726,7 @@ internal final class LegacyLayoutSolver {
         var signedConstant = constant
         var resolvedOperator = relationalOperator(for: constraint.relation)
         if direction == .rightToLeft,
-           isDirectional(constraint.firstAttribute) || isDirectional(constraint.secondAttribute) {
+           constraint.firstAttribute.isDirectional || constraint.secondAttribute.isDirectional {
             signedConstant = -constant
             // Mirroring a directional inequality reverses it:
             //   a.leading >= c.leading + 40  <=>  (M-a.maxX) >= (M-c.maxX)+40
@@ -1740,9 +1759,21 @@ internal final class LegacyLayoutSolver {
     }
 
     /// The expression for an attribute on an item, or `nil` when the item cannot
-    /// provide that attribute (unsupported baseline).
+    /// provide that attribute (a baseline it does not have).
     private func constraintExpression(for vars: ItemVariables, attribute: RRLayoutAttribute,
                                       otherItem: AnyObject?) -> Expression? {
+        if attribute.isContentDependent {
+            // A baseline or a margin: a fixed distance from an edge (or center) of the same item.
+            let base: RRLayoutAttribute
+            switch attribute {
+            case .firstBaseline: base = .top
+            case .lastBaseline: base = .bottom
+            default: base = attribute.ignoringMargins
+            }
+            guard let offset = attributeOffset(attribute, of: vars.item),
+                  let edge = constraintExpression(for: vars, attribute: base, otherItem: otherItem) else { return nil }
+            return offset == 0 ? edge : edge.plus(Expression(constant: offset))
+        }
         guard let size = scrollContentSizes[vars.identifier], let other = otherItem as? LegacyLayoutItem else {
             return expression(for: vars, attribute: attribute)
         }
@@ -1788,18 +1819,8 @@ internal final class LegacyLayoutSolver {
             return Expression(variables.minX).plus(Expression(variables.width).times(0.5))
         case .centerY:
             return Expression(variables.minY).plus(Expression(variables.height).times(0.5))
-        case .firstBaseline:
-            // Only supported when the item exposes baseline metrics; a plain view
-            // has no baseline (spec §2.5).
-            guard let offset = firstBaselineOffsets[variables.identifier] else {
-                return nil
-            }
-            return Expression(variables.minY).plus(Expression(constant: Double(offset)))
-        case .lastBaseline:
-            guard let offset = lastBaselineOffsets[variables.identifier] else {
-                return nil
-            }
-            return maxYExpression(variables).minus(Expression(constant: Double(offset)))
+        default:
+            return nil      // baselines and margins are offsets from the attributes above (constraintExpression)
         }
     }
 
@@ -1811,10 +1832,6 @@ internal final class LegacyLayoutSolver {
     /// `maxY` as an expression: `minY + height`.
     private func maxYExpression(_ variables: ItemVariables) -> Expression {
         Expression(variables.minY).plus(Expression(variables.height))
-    }
-
-    private func isDirectional(_ attribute: RRLayoutAttribute) -> Bool {
-        return attribute == .leading || attribute == .trailing
     }
 
     private func relationalOperator(for relation: RRLayoutRelation) -> RelationalOperator {
@@ -2250,21 +2267,8 @@ internal final class LegacyLayoutSolver {
             }
         }
 
-        // Every item has an entry in currentFrames, so it already is the per-item frame map. The resolved
-        // attributes (debugging/tests only; nothing on the layout path reads them) query each view's baselines,
-        // so a real layout pass skips them and only the dry-run `solve` fills them in.
-        var resolved: [ObjectIdentifier: LegacyResolvedFrame] = [:]
-        if !writingFrames {
-            for item in items {
-                let identifier = ObjectIdentifier(item as AnyObject)
-                guard let frame = currentFrames[identifier] else { continue }
-                resolved[identifier] = resolvedFrame(from: frame, item: item)
-            }
-        }
-
         return LegacyLayoutResult(frames: currentFrames,
-                                  brokenConstraints: brokenConstraints,
-                                  resolvedAttributes: resolved)
+                                  brokenConstraints: brokenConstraints)
     }
 
     /// The item's superitem origin in root-local coordinates.
@@ -2294,27 +2298,6 @@ internal final class LegacyLayoutSolver {
             return current
         }
         return root.layoutFrame.size
-    }
-
-    private func resolvedFrame(from frame: CGRect, item: LegacyLayoutItem) -> LegacyResolvedFrame {
-        // Baselines are positions, not stored geometry; derive them from the
-        // written frame and the item's content metrics (a missing provider falls
-        // back to the top/bottom edge for this debug struct only -- baseline
-        // CONSTRAINTS on such an item are recorded as broken and never solved).
-        let firstBaseline = frame.minY + (finite(item.layoutFirstBaselineOffsetFromTop) ?? 0)
-        let lastBaseline = frame.maxY - (finite(item.layoutLastBaselineOffsetFromBottom) ?? 0)
-        return LegacyResolvedFrame(
-            leading: frame.minX,
-            trailing: frame.maxX,
-            top: frame.minY,
-            bottom: frame.maxY,
-            width: frame.width,
-            height: frame.height,
-            centerX: frame.midX,
-            centerY: frame.midY,
-            firstBaseline: firstBaseline,
-            lastBaseline: lastBaseline
-        )
     }
 
     // MARK: Numeric helpers

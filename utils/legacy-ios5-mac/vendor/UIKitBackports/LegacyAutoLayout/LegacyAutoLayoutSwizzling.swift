@@ -155,7 +155,8 @@ private final class LegacyUIViewRuntimeHooks: NSObject {
         }
     }
 
-    /// `-[UIView willRemoveSubview:]`: record that the item tree changed.
+    /// `-[UIView willRemoveSubview:]` (the subview is leaving, not being reordered): drop the constraints that
+    /// reach into it and record that the item tree changed.
     @objc dynamic func rr_r_willRemoveSubview(_ subview: UIView) {
         LegacyAutoLayoutInstaller.callOriginalVoidObject(
             selector: LegacyHookSelector.willRemoveSubview_,
@@ -163,6 +164,7 @@ private final class LegacyUIViewRuntimeHooks: NSObject {
             argument: subview
         )
         if LegacyAutoLayout.isActive {
+            bridgedView(self).legacyRemoveConstraints(referringInto: subview)
             LegacyLayoutMutation.bumpHierarchy()
         }
     }
@@ -407,14 +409,6 @@ private final class LegacyUIViewRuntimeHooks: NSObject {
     /// `-[UIView setNeedsUpdateConstraints]` replacement.
     @objc dynamic func rr_a_setNeedsUpdateConstraints() {
         bridgedView(self).legacySetNeedsUpdateConstraints()
-    }
-
-    /// `-[UIView setNeedsLayout]` replacement. RRAutoLayout did not replace this method (it is not in
-    /// its `+load` list); the hook is kept here for completeness of the bridge's invalidation surface
-    /// and is only installed if a caller explicitly asks for it. The default installer leaves UIKit's
-    /// `setNeedsLayout` untouched.
-    @objc dynamic func rr_a_setNeedsLayout() {
-        bridgedView(self).legacySetNeedsLayout()
     }
 }
 

@@ -30,13 +30,7 @@ extension UIView {
         guard !legacyTranslatesAutoresizingMaskIntoConstraints,
               let scroll = superview as? UIScrollView,
               scroll.layoutHasScrollContent else { return self }
-        let contentBoundary = scroll.legacyConstraints.contains { constraint in
-            guard constraint.relation == .equal,
-                  constraint.firstAttribute == .bottom,
-                  constraint.secondAttribute == .bottom else { return false }
-            return ((constraint.firstItem as? UIView) === self && (constraint.secondItem as? UIView) === scroll)
-                || ((constraint.secondItem as? UIView) === self && (constraint.firstItem as? UIView) === scroll)
-        }
+        let contentBoundary = scroll.legacyConstraints.contains { $0.equatesBottoms(of: self, and: scroll) }
         return contentBoundary ? scroll : self
     }
 
@@ -87,7 +81,7 @@ extension UIView {
             guard constraint.relation == .equal else { return false }
             let first = constraint.firstItem as? UIView
             let second = constraint.secondItem as? UIView
-            let attribute = first === self ? constraint.firstAttribute : constraint.secondAttribute
+            let attribute = (first === self ? constraint.firstAttribute : constraint.secondAttribute).ignoringMargins
             guard first === self || second === self else { return false }
             return (attribute == .centerX && !pinnedByEquality.width)
                 || (attribute == .centerY && !pinnedByEquality.height)
