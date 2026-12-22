@@ -15,18 +15,22 @@
 // declaration next to CDispatch. Clients still get the SDK C API through Foundation/Darwin.
 
 import CDispatch
+import Darwin
 
 /// dispatch_assert
 
-@available(macOS 10.12, iOS 10.0, tvOS 10.0, watchOS 3.0, *)
+@available(macOS 10.12, iOS 5.0, tvOS 10.0, watchOS 3.0, *)
 public enum DispatchPredicate {
 	case onQueue(DispatchQueue)
 	case onQueueAsBarrier(DispatchQueue)
 	case notOnQueue(DispatchQueue)
 }
 
-@available(macOS 10.12, iOS 10.0, tvOS 10.0, watchOS 3.0, *)
+@available(macOS 10.12, iOS 5.0, tvOS 10.0, watchOS 3.0, *)
 public func _dispatchPreconditionTest(_ condition: DispatchPredicate) -> Bool {
+	guard #available(macOS 10.12, iOS 10.0, tvOS 10.0, watchOS 3.0, *) else {
+		return _legacyDispatchPreconditionTest(condition)
+	}
 	switch condition {
 	case .onQueue(let q):
 		dispatch_assert_queue(q.__wrapped)
@@ -38,8 +42,20 @@ public func _dispatchPreconditionTest(_ condition: DispatchPredicate) -> Bool {
 	return true
 }
 
+// Before iOS 10 libdispatch cannot say which queues the current thread is running on (a block submitted
+// with sync() is also "on" the queue it was submitted from). Only the main queue can be decided exactly,
+// by the main thread; for any other queue the condition is taken to hold rather than risk a false failure.
+private func _legacyDispatchPreconditionTest(_ condition: DispatchPredicate) -> Bool {
+	switch condition {
+	case .onQueue(let q), .onQueueAsBarrier(let q):
+		return q !== DispatchQueue.main || pthread_main_np() != 0
+	case .notOnQueue(let q):
+		return q !== DispatchQueue.main || pthread_main_np() == 0
+	}
+}
+
 @_transparent
-@available(macOS 10.12, iOS 10.0, tvOS 10.0, watchOS 3.0, *)
+@available(macOS 10.12, iOS 5.0, tvOS 10.0, watchOS 3.0, *)
 public func dispatchPrecondition(condition: @autoclosure () -> DispatchPredicate, file: StaticString = #file, line: UInt = #line) {
 	// precondition is able to determine release-vs-debug asserts where the overlay
 	// cannot, so formulating this into a call that we can call with precondition()
@@ -52,106 +68,64 @@ public struct DispatchQoS : Equatable {
 	public let qosClass: QoSClass
 	public let relativePriority: Int
 
-	#if LEGACY_IOS5
-	@available(iOS 5.0, *)
-	#else
-	@available(macOS 10.10, iOS 8.0, *)
-	#endif
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let background = DispatchQoS(qosClass: .background, relativePriority: 0)
 
-	#if LEGACY_IOS5
-	@available(iOS 5.0, *)
-	#else
-	@available(macOS 10.10, iOS 8.0, *)
-	#endif
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let utility = DispatchQoS(qosClass: .utility, relativePriority: 0)
 
-	#if LEGACY_IOS5
-	@available(iOS 5.0, *)
-	#else
-	@available(macOS 10.10, iOS 8.0, *)
-	#endif
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let `default` = DispatchQoS(qosClass: .default, relativePriority: 0)
 
-	#if LEGACY_IOS5
-	@available(iOS 5.0, *)
-	#else
-	@available(macOS 10.10, iOS 8.0, *)
-	#endif
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let userInitiated = DispatchQoS(qosClass: .userInitiated, relativePriority: 0)
 
-	#if LEGACY_IOS5
-	@available(iOS 5.0, *)
-	#else
-	@available(macOS 10.10, iOS 8.0, *)
-	#endif
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let userInteractive = DispatchQoS(qosClass: .userInteractive, relativePriority: 0)
 
 	public static let unspecified = DispatchQoS(qosClass: .unspecified, relativePriority: 0)
 
 	public enum QoSClass {
-		#if LEGACY_IOS5
-		@available(iOS 5.0, *)
-		#else
-		@available(macOS 10.10, iOS 8.0, *)
-		#endif
+		@available(macOS 10.10, iOS 5.0, *)
 		case background
 
-		#if LEGACY_IOS5
-		@available(iOS 5.0, *)
-		#else
-		@available(macOS 10.10, iOS 8.0, *)
-		#endif
+		@available(macOS 10.10, iOS 5.0, *)
 		case utility
 
-		#if LEGACY_IOS5
-		@available(iOS 5.0, *)
-		#else
-		@available(macOS 10.10, iOS 8.0, *)
-		#endif
+		@available(macOS 10.10, iOS 5.0, *)
 		case `default`
 
-		#if LEGACY_IOS5
-		@available(iOS 5.0, *)
-		#else
-		@available(macOS 10.10, iOS 8.0, *)
-		#endif
+		@available(macOS 10.10, iOS 5.0, *)
 		case userInitiated
 
-		#if LEGACY_IOS5
-		@available(iOS 5.0, *)
-		#else
-		@available(macOS 10.10, iOS 8.0, *)
-		#endif
+		@available(macOS 10.10, iOS 5.0, *)
 		case userInteractive
 
 		case unspecified
 
-		// _OSQoSClass is internal on Linux, so this initialiser has to 
-		// remain as an internal init.
-		#if LEGACY_IOS5
-		@available(iOS 5.0, *)
-		#else
-		@available(macOS 10.10, iOS 8.0, *)
-		#endif
-		internal init?(rawValue: _OSQoSClass) {
-			switch rawValue {
+		internal init(_ osClass: _OSQoSClass) {
+			switch osClass {
 			case .QOS_CLASS_BACKGROUND: self = .background
 			case .QOS_CLASS_UTILITY: self = .utility
 			case .QOS_CLASS_DEFAULT: self = .default
 			case .QOS_CLASS_USER_INITIATED: self = .userInitiated
 			case .QOS_CLASS_USER_INTERACTIVE: self = .userInteractive
 			case .QOS_CLASS_UNSPECIFIED: self = .unspecified
-			default: return nil
 			}
 		}
 
-		#if LEGACY_IOS5
-		@available(iOS 5.0, *)
-		#else
 		@available(macOS 10.10, iOS 8.0, *)
-		#endif
-		internal var rawValue: _OSQoSClass {
+		public init?(rawValue: qos_class_t) {
+			guard let osClass = _OSQoSClass(rawValue: rawValue.rawValue) else { return nil }
+			self.init(osClass)
+		}
+
+		@available(macOS 10.10, iOS 8.0, *)
+		public var rawValue: qos_class_t {
+			return qos_class_t(rawValue: _osClass.rawValue)
+		}
+
+		internal var _osClass: _OSQoSClass {
 			switch self {
 			case .background: return .QOS_CLASS_BACKGROUND
 			case .utility: return .QOS_CLASS_UTILITY
@@ -175,6 +149,7 @@ public func ==(a: DispatchQoS, b: DispatchQoS) -> Bool {
 
 /// 
 
+@frozen
 public enum DispatchTimeoutResult {
     static let KERN_OPERATION_TIMED_OUT:Int = 49
 	case success
@@ -193,7 +168,7 @@ extension DispatchGroup {
 		}
 	}
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func notify(queue: DispatchQueue, work: DispatchWorkItem) {
 		dispatch_group_notify(self.__wrapped, queue.__wrapped, work._block)
 	}

@@ -27,6 +27,7 @@ add_swift_target_library(swiftFoundation ${SWIFT_SDK_OVERLAY_LIBRARY_BUILD_TYPES
   LegacyBase64.swift
   IndexSet.swift
   JSONEncoder.swift
+  JSONSlashes.swift
   Locale.swift
   Measurement.swift
   Notification.swift
@@ -59,6 +60,7 @@ add_swift_target_library(swiftFoundation ${SWIFT_SDK_OVERLAY_LIBRARY_BUILD_TYPES
   PlistEncoder.swift
   Progress.swift
   ReferenceConvertible.swift
+  ScannerAPI.swift
   String.swift
   TimeZone.swift
   URL.swift

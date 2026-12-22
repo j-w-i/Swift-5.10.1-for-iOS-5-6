@@ -1966,6 +1966,39 @@ extension URLError.Code {
   }
 }
 
+@available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)
+extension URLError {
+  /// Reasons used by URLError to indicate why a background URLSessionTask was cancelled.
+  public enum BackgroundTaskCancelledReason : Int {
+    case userForceQuitApplication
+    case backgroundUpdatesDisabled
+    case insufficientSystemResources
+  }
+
+  /// Reasons used by URLError to indicate that a URLSessionTask failed because of unsatisfiable network
+  /// constraints.
+  public enum NetworkUnavailableReason : Int {
+    case cellular
+    case expensive
+    case constrained
+  }
+
+  /// The reason why a background URLSessionTask was cancelled.
+  public var backgroundTaskCancelledReason: BackgroundTaskCancelledReason? {
+    return (_nsUserInfo[NSURLErrorBackgroundTaskCancelledReasonKey] as? Int).flatMap(BackgroundTaskCancelledReason.init(rawValue:))
+  }
+
+  /// The reason why the network is unavailable when the task failed due to unsatisfiable network constraints.
+  public var networkUnavailableReason: NetworkUnavailableReason? {
+    return (_nsUserInfo[NSURLErrorNetworkUnavailableReasonKey] as? Int).flatMap(NetworkUnavailableReason.init(rawValue:))
+  }
+
+  /// The resume data of a cancelled or failed download task, if any.
+  public var downloadTaskResumeData: Data? {
+    return _nsUserInfo[NSURLSessionDownloadTaskResumeData] as? Data
+  }
+}
+
 extension URLError {
   private var _nsUserInfo: [AnyHashable : Any] {
     return (self as NSError).userInfo

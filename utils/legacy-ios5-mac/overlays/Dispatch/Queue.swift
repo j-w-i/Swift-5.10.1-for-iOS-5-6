@@ -113,14 +113,20 @@ extension DispatchQueue {
 	}
 
 	public class func concurrentPerform(iterations: Int, execute work: (Int) -> Void) {
-		_swift_dispatch_apply_current(iterations, work)
+		if #available(iOS 7.0, *) {
+			_swift_dispatch_apply_current(iterations, work)
+		} else {
+			// The shim passes DISPATCH_APPLY_AUTO, a null queue, which libdispatch dereferences before iOS 7
+			// (see DISPATCH_APPLY_AUTO_AVAILABLE in dispatch/queue.h).
+			CDispatch.dispatch_apply(iterations, global(qos: .default).__wrapped, work)
+		}
 	}
 
 	// Legacy: the main and global queues are immortal, so each has one permanent wrapper (as stock
 	// Swift's are one object): DispatchQueue.main === DispatchQueue.main, and an access is a load.
 	// Adopted through _LegacyDispatchWrappers, so a wrapper Objective-C handed over first is the one.
 	public class var main: DispatchQueue {
-		return _legacyMainQueue
+		return _mainQueue
 	}
 
 	@available(macOS, deprecated: 10.10, message: "")
@@ -129,36 +135,24 @@ extension DispatchQueue {
 	@available(watchOS, deprecated, message: "")
 	public class func global(priority: GlobalQueuePriority) -> DispatchQueue {
 		switch priority {
-		case .high: return _legacyGlobalHigh
-		case .default: return _legacyGlobalDefault
-		case .low: return _legacyGlobalLow
-		case .background: return _legacyGlobalBackground
+		case .high: return _globalHigh
+		case .default: return _globalDefault
+		case .low: return _globalLow
+		case .background: return _globalBackground
 		}
 	}
 
-#if LEGACY_IOS5
-	/// Genuine `DispatchQueue.global(qos:)`, available from iOS 5 in this legacy
-	/// configuration because the pre-QoS libdispatch global queues are selected
-	/// by priority. The requested QoS class is mapped to the equivalent legacy
-	/// priority; iOS 5 has no QoS scheduling classes, so relative scheduling
-	/// weight beyond those four priorities cannot be reproduced here.
-	@available(iOS 5.0, *)
+	/// Before iOS 8, which introduced QoS classes, this is the global queue of the nearest priority.
+	@available(macOS 10.10, iOS 5.0, *)
 	public class func global(qos: DispatchQoS.QoSClass = .default) -> DispatchQueue {
-		let priority: GlobalQueuePriority
 		switch qos {
-		case .userInteractive, .userInitiated: priority = .high
-		case .default, .unspecified: priority = .default
-		case .utility: priority = .low
-		case .background: priority = .background
+		case .userInteractive: return _globalUserInteractive
+		case .userInitiated: return _globalUserInitiated
+		case .default, .unspecified: return _globalDefault
+		case .utility: return _globalUtility
+		case .background: return _globalQoSBackground
 		}
-		return global(priority: priority)
 	}
-#else
-	@available(macOS 10.10, iOS 8.0, *)
-	public class func global(qos: DispatchQoS.QoSClass = .default) -> DispatchQueue {
-		return DispatchQueue(queue: CDispatch.dispatch_get_global_queue(Int(qos.rawValue.rawValue), 0))
-	}
-#endif
 
 	public class func getSpecific<T>(key: DispatchSpecificKey<T>) -> T? {
 		let k = Unmanaged.passUnretained(key).toOpaque()
@@ -183,7 +177,7 @@ extension DispatchQueue {
 			attr = autoreleaseFrequency._attr(attr: attr)
 		}
 		if #available(macOS 10.10, iOS 8.0, *), qos != .unspecified {
-			attr = CDispatch.dispatch_queue_attr_make_with_qos_class(attr, qos.qosClass.rawValue.rawValue, Int32(qos.relativePriority))
+			attr = CDispatch.dispatch_queue_attr_make_with_qos_class(attr, qos.qosClass._osClass.rawValue, Int32(qos.relativePriority))
 		}
 
 		if #available(macOS 10.12, iOS 10.0, tvOS 10.0, watchOS 3.0, *) {
@@ -220,9 +214,13 @@ extension DispatchQueue {
 	/// - parameter execute: The work item to be invoked on the queue.
 	/// - SeeAlso: `async(execute:)`
 	///
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func sync(execute workItem: DispatchWorkItem) {
-		CDispatch.dispatch_sync(self.__wrapped, workItem._block)
+		if workItem._needsBarrierSubmission {
+			CDispatch.dispatch_barrier_sync(self.__wrapped, workItem._block)
+		} else {
+			CDispatch.dispatch_sync(self.__wrapped, workItem._block)
+		}
 	}
 
 	///
@@ -241,9 +239,27 @@ extension DispatchQueue {
 	/// - parameter execute: The work item to be invoked on the queue.
 	/// - SeeAlso: `sync(execute:)`
 	///
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func async(execute workItem: DispatchWorkItem) {
-		CDispatch.dispatch_async(self.__wrapped, workItem._block)
+		if workItem._needsBarrierSubmission {
+			CDispatch.dispatch_barrier_async(self.__wrapped, workItem._block)
+		} else {
+			CDispatch.dispatch_async(self.__wrapped, workItem._block)
+		}
+	}
+
+	///
+	/// Submits a work item for asynchronous execution on this queue and returns after it has finished.
+	///
+	/// Unlike `sync(execute:)`, the work item observes the queue's attributes (such as autorelease frequency
+	/// and QoS class).
+	///
+	/// - parameter execute: The work item to be invoked on the queue.
+	/// - SeeAlso: `sync(execute:)`
+	///
+	@available(macOS 10.14, iOS 12.0, *)
+	public func asyncAndWait(execute workItem: DispatchWorkItem) {
+		CDispatch.dispatch_async_and_wait(self.__wrapped, workItem._block)
 	}
 
 	///
@@ -255,9 +271,26 @@ extension DispatchQueue {
 	/// - parameter execute: The work item to be invoked on the queue.
 	/// - SeeAlso: `sync(execute:)`
 	///
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func async(group: DispatchGroup, execute workItem: DispatchWorkItem) {
-		CDispatch.dispatch_group_async(group.__wrapped, self.__wrapped, workItem._block)
+		if workItem._needsBarrierSubmission {
+			_barrierAsync(group: group, workItem._block)
+		} else {
+			CDispatch.dispatch_group_async(group.__wrapped, self.__wrapped, workItem._block)
+		}
+	}
+
+	// Before iOS 8 only: dispatch_group_async has no barrier form, and a block cannot ask for it.
+	private func _barrierAsync(group: DispatchGroup?, _ block: @escaping @convention(block) () -> Void) {
+		guard let group = group else {
+			CDispatch.dispatch_barrier_async(self.__wrapped, block)
+			return
+		}
+		group.enter()
+		CDispatch.dispatch_barrier_async(self.__wrapped) {
+			block()
+			group.leave()
+		}
 	}
 
 	///
@@ -298,6 +331,9 @@ extension DispatchQueue {
 		if #available(macOS 10.10, iOS 8.0, *), (qos != .unspecified || !flags.isEmpty) {
 			let workItem = DispatchWorkItem(qos: qos, flags: flags, block: work)
 			block = workItem._block
+		} else if flags.contains(.barrier) {
+			_barrierAsync(group: group, work)
+			return
 		}
 
 		if let g = group {
@@ -343,14 +379,17 @@ extension DispatchQueue {
 	{
 		var result: T?
 		var error: Swift.Error?
-		let workItem = DispatchWorkItem(flags: flags, noescapeBlock: {
-			do {
-				result = try work()
-			} catch let e {
-				error = e
-			}
-		})
-		fn(workItem)
+		// Creating the item copies the block, so upstream's noescape block here traps as having escaped. The
+		// item, and the copy with it, is gone when withoutActuallyEscaping checks.
+		withoutActuallyEscaping(work) { _work in
+			fn(DispatchWorkItem(_flagsOnly: flags) {
+				do {
+					result = try _work()
+				} catch let e {
+					error = e
+				}
+			})
+		}
 		if let e = error {
 			return try rescue(e)
 		} else {
@@ -389,6 +428,8 @@ extension DispatchQueue {
 			return try self._syncHelper(fn: _syncBarrier, execute: work, rescue: { throw $0 })
 		} else if #available(macOS 10.10, iOS 8.0, *), !flags.isEmpty {
 			return try self._syncHelper(fn: sync, flags: flags, execute: work, rescue: { throw $0 })
+		} else if flags.contains(.barrier) {
+			return try self._syncHelper(fn: _syncBarrier, execute: work, rescue: { throw $0 })
 		} else {
 			return try self._syncHelper(fn: sync, execute: work, rescue: { throw $0 })
 		}
@@ -466,7 +507,7 @@ extension DispatchQueue {
 	/// - SeeAlso: `asyncAfter(deadline:qos:flags:execute:)`
 	/// - SeeAlso: `DispatchTime`
 	///
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func asyncAfter(deadline: DispatchTime, execute: DispatchWorkItem) {
 		CDispatch.dispatch_after(deadline.rawValue, self.__wrapped, execute._block)
 	}
@@ -481,7 +522,7 @@ extension DispatchQueue {
 	/// - SeeAlso: `asyncAfter(wallDeadline:qos:flags:execute:)`
 	/// - SeeAlso: `DispatchTime`
 	///
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func asyncAfter(wallDeadline: DispatchWallTime, execute: DispatchWorkItem) {
 		CDispatch.dispatch_after(wallDeadline.rawValue, self.__wrapped, execute._block)
 	}
@@ -489,7 +530,7 @@ extension DispatchQueue {
 	@available(macOS 10.10, iOS 8.0, *)
 	public var qos: DispatchQoS {
 		var relPri: Int32 = 0
-		let cls = DispatchQoS.QoSClass(rawValue: _OSQoSClass(qosClass: dispatch_queue_get_qos_class(self.__wrapped, &relPri))!)!
+		let cls = DispatchQoS.QoSClass(_OSQoSClass(rawValue: dispatch_queue_get_qos_class(self.__wrapped, &relPri))!)
 		return DispatchQoS(qosClass: cls, relativePriority: Int(relPri))
 	}
 
@@ -525,15 +566,22 @@ private func _destructDispatchSpecificValue(ptr: UnsafeMutableRawPointer?) {
 }
 
 // Permanent wrappers for the immortal queues (see DispatchQueue.main).
-private func _legacyImmortalQueue(_ raw: dispatch_queue_t) -> DispatchQueue {
+private func _immortalQueue(_ raw: dispatch_queue_t) -> DispatchQueue {
 	return _LegacyDispatchWrappers.shared.unique(_LegacyDispatchWrappers.key(raw)) { DispatchQueue(queue: raw) }
 }
-private let _legacyMainQueue = _legacyImmortalQueue(_swift_dispatch_get_main_queue())
-private let _legacyGlobalHigh = _legacyImmortalQueue(
-	CDispatch.dispatch_get_global_queue(Int(DispatchQueue.GlobalQueuePriority.high._translatedValue), 0))
-private let _legacyGlobalDefault = _legacyImmortalQueue(
-	CDispatch.dispatch_get_global_queue(Int(DispatchQueue.GlobalQueuePriority.default._translatedValue), 0))
-private let _legacyGlobalLow = _legacyImmortalQueue(
-	CDispatch.dispatch_get_global_queue(Int(DispatchQueue.GlobalQueuePriority.low._translatedValue), 0))
-private let _legacyGlobalBackground = _legacyImmortalQueue(
-	CDispatch.dispatch_get_global_queue(Int(DispatchQueue.GlobalQueuePriority.background._translatedValue), 0))
+private func _globalQueue(_ priority: DispatchQueue.GlobalQueuePriority) -> DispatchQueue {
+	return _immortalQueue(CDispatch.dispatch_get_global_queue(priority._translatedValue, 0))
+}
+private func _globalQueue(_ qos: DispatchQoS.QoSClass, before8 priority: DispatchQueue.GlobalQueuePriority) -> DispatchQueue {
+	guard #available(iOS 8.0, *) else { return _globalQueue(priority) }
+	return _immortalQueue(CDispatch.dispatch_get_global_queue(Int(qos._osClass.rawValue), 0))
+}
+private let _mainQueue = _immortalQueue(_swift_dispatch_get_main_queue())
+private let _globalHigh = _globalQueue(.high)
+private let _globalDefault = _globalQueue(.default)
+private let _globalLow = _globalQueue(.low)
+private let _globalBackground = _globalQueue(.background)
+private let _globalUserInteractive = _globalQueue(.userInteractive, before8: .high)
+private let _globalUserInitiated = _globalQueue(.userInitiated, before8: .high)
+private let _globalUtility = _globalQueue(.utility, before8: .low)
+private let _globalQoSBackground = _globalQueue(.background, before8: .background)

@@ -188,17 +188,15 @@ public struct DateComponents : ReferenceConvertible, Hashable, Equatable, _Mutab
     }
     
     /// Set to true if these components represent a leap month.
-#if LEGACY_IOS5
-    // NSDateComponents.leapMonth is iOS 6+. iOS 5 components cannot represent a leap month, so it is
+    // NSDateComponents.leapMonth is iOS 6+. iOS 5 components cannot represent a leap month, so there it is
     // always "not a leap month"; assignments are accepted and ignored.
     public var isLeapMonth: Bool? {
-        get { return _handle.map { _ in false } }
-        set { _ = newValue }
-    }
-#else
-    public var isLeapMonth: Bool? {
-        get { return _handle.map { $0.isLeapMonth } }
+        get {
+            guard #available(macOS 10.8, iOS 6.0, *) else { return false }
+            return _handle.map { $0.isLeapMonth }
+        }
         set {
+            guard #available(macOS 10.8, iOS 6.0, *) else { return }
             _applyMutation {
                 // Technically, the underlying class does not support setting isLeapMonth to nil, but it could - so we leave the API consistent.
                 if let b = newValue {
@@ -209,7 +207,6 @@ public struct DateComponents : ReferenceConvertible, Hashable, Equatable, _Mutab
             }
         }
     }
-#endif
     
     /// Returns a `Date` calculated from the current components using the `calendar` property.
     public var date: Date? {

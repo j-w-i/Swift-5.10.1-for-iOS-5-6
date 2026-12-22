@@ -441,7 +441,62 @@ public struct URLResourceValues {
     @available(macOS 10.13, iOS 11.0, tvOS 11.0, watchOS 4.0, *)
     public var volumeSupportsAccessPermissions : Bool? { return _get(.volumeSupportsAccessPermissionsKey) }
     
+    /// true if this item is synced to the cloud, false if it is only a local file. 
+    public var isUbiquitousItem : Bool? { return _get(.isUbiquitousItemKey) }
+
+    /// true if this item has conflicts outstanding. 
+    public var ubiquitousItemHasUnresolvedConflicts : Bool? { return _get(.ubiquitousItemHasUnresolvedConflictsKey) }
+
+    /// true if data is being downloaded for this item. 
+    public var ubiquitousItemIsDownloading : Bool? { return _get(.ubiquitousItemIsDownloadingKey) }
+
+    /// true if there is data present in the cloud for this item. 
+    public var ubiquitousItemIsUploaded : Bool? { return _get(.ubiquitousItemIsUploadedKey) }
+
+    /// true if data is being uploaded for this item. 
+    public var ubiquitousItemIsUploading : Bool? { return _get(.ubiquitousItemIsUploadingKey) }
     
+    /// returns the download status of this item.
+    @available(macOS 10.9, iOS 7.0, *)
+    public var ubiquitousItemDownloadingStatus : URLUbiquitousItemDownloadingStatus? { return _get(.ubiquitousItemDownloadingStatusKey) }
+    
+    /// returns the error when downloading the item from iCloud failed, see the NSUbiquitousFile section in FoundationErrors.h
+    @available(macOS 10.9, iOS 7.0, *)
+    public var ubiquitousItemDownloadingError : NSError? { return _get(.ubiquitousItemDownloadingErrorKey) }
+
+    /// returns the error when uploading the item to iCloud failed, see the NSUbiquitousFile section in FoundationErrors.h
+    @available(macOS 10.9, iOS 7.0, *)
+    public var ubiquitousItemUploadingError : NSError? { return _get(.ubiquitousItemUploadingErrorKey) }
+    
+    /// returns whether a download of this item has already been requested with an API like `startDownloadingUbiquitousItem(at:) throws`.
+    @available(macOS 10.10, iOS 8.0, *)
+    public var ubiquitousItemDownloadRequested : Bool? { return _get(.ubiquitousItemDownloadRequestedKey) }
+    
+    /// returns the name of this item's container as displayed to users.
+    @available(macOS 10.10, iOS 8.0, *)
+    public var ubiquitousItemContainerDisplayName : String? { return _get(.ubiquitousItemContainerDisplayNameKey) }
+    
+#if os(macOS) || os(iOS)
+    // true if ubiquitous item is shared.
+    @available(macOS 10.13, iOS 11.0, *) @available(tvOS, unavailable) @available(watchOS, unavailable)
+    public var ubiquitousItemIsShared: Bool? { return _get(.ubiquitousItemIsSharedKey) }
+    
+    // The current user's role for this shared item, or nil if not shared
+    @available(macOS 10.13, iOS 11.0, *) @available(tvOS, unavailable) @available(watchOS, unavailable)
+    public var ubiquitousSharedItemCurrentUserRole: URLUbiquitousSharedItemRole? { return _get(.ubiquitousSharedItemCurrentUserRoleKey) }
+    
+    // The permissions for the current user, or nil if not shared.
+    @available(macOS 10.13, iOS 11.0, *) @available(tvOS, unavailable) @available(watchOS, unavailable)
+    public var ubiquitousSharedItemCurrentUserPermissions: URLUbiquitousSharedItemPermissions? { return _get(.ubiquitousSharedItemCurrentUserPermissionsKey) }
+    
+    // The name components for the owner, or nil if not shared.
+    @available(macOS 10.13, iOS 11.0, *) @available(tvOS, unavailable) @available(watchOS, unavailable)
+    public var ubiquitousSharedItemOwnerNameComponents: PersonNameComponents? { return _get(.ubiquitousSharedItemOwnerNameComponentsKey) }
+    
+    // The name components for the most recent editor, or nil if not shared.
+    @available(macOS 10.13, iOS 11.0, *) @available(tvOS, unavailable) @available(watchOS, unavailable)
+    public var ubiquitousSharedItemMostRecentEditorNameComponents: PersonNameComponents? { return _get(.ubiquitousSharedItemMostRecentEditorNameComponentsKey) }
+#endif
     
 #if !os(macOS)
     /// The protection level for this file
@@ -785,36 +840,150 @@ public struct URL : ReferenceConvertible, Equatable {
     public var pathExtension: String {
         return _url.pathExtension ?? ""
     }
-
-    // The path-building methods are NSURL API available since iOS 4/5; the legacy overlay's struct
-    // simply never exposed them, which made ordinary file code (`dir.appendingPathComponent("x")`)
-    // fail to compile.
-    public func appendingPathComponent(_ pathComponent: String) -> URL {
-        if let r = _url.appendingPathComponent(pathComponent) { return URL(reference: r as NSURL) }
-        return self
-    }
+    
+    /// Returns a URL constructed by appending the given path component to self.
+    ///
+    /// - parameter pathComponent: The path component to add.
+    /// - parameter isDirectory: If `true`, then a trailing `/` is added to the resulting path.
     public func appendingPathComponent(_ pathComponent: String, isDirectory: Bool) -> URL {
-        if let r = _url.appendingPathComponent(pathComponent, isDirectory: isDirectory) { return URL(reference: r as NSURL) }
-        return self
+        if let result = _url.appendingPathComponent(pathComponent, isDirectory: isDirectory) {
+            return result
+        } else {
+            // Now we need to do something more expensive
+            if var c = URLComponents(url: self, resolvingAgainstBaseURL: true) {
+                c.path = (c.path as NSString).appendingPathComponent(pathComponent)
+                
+                if let result = c.url {
+                    return result
+                } else {
+                    // Couldn't get url from components
+                    // Ultimate fallback:
+                    return self
+                }
+            } else {
+                return self
+            }
+        }
     }
+    
+    /// Returns a URL constructed by appending the given path component to self.
+    ///
+    /// - note: This function performs a file system operation to determine if the path component is a directory. If so, it will append a trailing `/`. If you know in advance that the path component is a directory or not, then use `func appendingPathComponent(_:isDirectory:)`.
+    /// - parameter pathComponent: The path component to add.
+    public func appendingPathComponent(_ pathComponent: String) -> URL {
+        if let result = _url.appendingPathComponent(pathComponent) {
+            return result
+        } else {
+            // Now we need to do something more expensive
+            if var c = URLComponents(url: self, resolvingAgainstBaseURL: true) {
+                c.path = (c.path as NSString).appendingPathComponent(pathComponent)
+                
+                if let result = c.url {
+                    return result
+                } else {
+                    // Couldn't get url from components
+                    // Ultimate fallback:
+                    return self
+                }
+            } else {
+                // Ultimate fallback:
+                return self
+            }
+        }
+    }
+    
+    /// Returns a URL constructed by removing the last path component of self.
+    ///
+    /// This function may either remove a path component or append `/..`.
+    ///
+    /// If the URL has an empty path (e.g., `http://www.example.com`), then this function will return the URL unchanged.
     public func deletingLastPathComponent() -> URL {
-        if let r = _url.deletingLastPathComponent { return URL(reference: r as NSURL) }
-        return self
+        // This is a slight behavior change from NSURL, but better than returning "http://www.example.com../".
+        if path.isEmpty {
+            return self
+        }
+        
+        if let result = _url.deletingLastPathComponent.map({ URL(reference: $0 as NSURL) }) {
+            return result
+        } else {
+            return self
+        }
     }
+    
+    /// Returns a URL constructed by appending the given path extension to self.
+    ///
+    /// If the URL has an empty path (e.g., `http://www.example.com`), then this function will return the URL unchanged.
+    ///
+    /// Certain special characters (for example, Unicode Right-To-Left marks) cannot be used as path extensions. If any of those are contained in `pathExtension`, the function will return the URL unchanged.
+    /// - parameter pathExtension: The extension to append.
     public func appendingPathExtension(_ pathExtension: String) -> URL {
-        if let r = _url.appendingPathExtension(pathExtension) { return URL(reference: r as NSURL) }
-        return self
+        if path.isEmpty {
+            return self
+        }
+        
+        if let result = _url.appendingPathExtension(pathExtension) {
+            return result
+        } else {
+            return self
+        }
     }
+    
+    /// Returns a URL constructed by removing any path extension.
+    ///
+    /// If the URL has an empty path (e.g., `http://www.example.com`), then this function will return the URL unchanged.
     public func deletingPathExtension() -> URL {
-        if let r = _url.deletingPathExtension { return URL(reference: r as NSURL) }
-        return self
+        if path.isEmpty {
+            return self
+        }
+
+        if let result = _url.deletingPathExtension.map({ URL(reference: $0 as NSURL) }) {
+            return result
+        } else {
+            return self
+        }
     }
-    public mutating func appendPathComponent(_ pathComponent: String) { self = appendingPathComponent(pathComponent) }
-    public mutating func deleteLastPathComponent() { self = deletingLastPathComponent() }
-    public mutating func appendPathExtension(_ pathExtension: String) { self = appendingPathExtension(pathExtension) }
-    public mutating func deletePathExtension() { self = deletingPathExtension() }
+
+    /// Appends a path component to the URL.
+    ///
+    /// - parameter pathComponent: The path component to add.
+    /// - parameter isDirectory: Use `true` if the resulting path is a directory.
+    public mutating func appendPathComponent(_ pathComponent: String, isDirectory: Bool) {
+        self = appendingPathComponent(pathComponent, isDirectory: isDirectory)
+    }
     
+    /// Appends a path component to the URL.
+    ///
+    /// - note: This function performs a file system operation to determine if the path component is a directory. If so, it will append a trailing `/`. If you know in advance that the path component is a directory or not, then use `func appendingPathComponent(_:isDirectory:)`.
+    /// - parameter pathComponent: The path component to add.
+    public mutating func appendPathComponent(_ pathComponent: String) {
+        self = appendingPathComponent(pathComponent)
+    }
     
+    /// Appends the given path extension to self.
+    ///
+    /// If the URL has an empty path (e.g., `http://www.example.com`), then this function will do nothing.
+    /// Certain special characters (for example, Unicode Right-To-Left marks) cannot be used as path extensions. If any of those are contained in `pathExtension`, the function will return the URL unchanged.
+    /// - parameter pathExtension: The extension to append.
+    public mutating func appendPathExtension(_ pathExtension: String) {
+        self = appendingPathExtension(pathExtension)
+    }
+
+    /// Returns a URL constructed by removing the last path component of self.
+    ///
+    /// This function may either remove a path component or append `/..`.
+    ///
+    /// If the URL has an empty path (e.g., `http://www.example.com`), then this function will do nothing.
+    public mutating func deleteLastPathComponent() {
+        self = deletingLastPathComponent()
+    }
+    
+
+    /// Returns a URL constructed by removing any path extension.
+    ///
+    /// If the URL has an empty path (e.g., `http://www.example.com`), then this function will do nothing.
+    public mutating func deletePathExtension() {
+        self = deletingPathExtension()
+    }
     
     /// Returns a `URL` with any instances of ".." or "." removed from its path.
     public var standardized : URL {

@@ -76,6 +76,9 @@ open class JSONEncoder {
         /// Produce JSON with dictionary keys sorted in lexicographic order.
         @available(macOS 10.13, iOS 11.0, watchOS 4.0, tvOS 11.0, *)
         public static let sortedKeys    = OutputFormatting(rawValue: 1 << 1)
+
+        /// Produce JSON with `/` written as is, instead of as `\/`.
+        public static let withoutEscapingSlashes = OutputFormatting(rawValue: 1 << 3)
     }
 
     /// The strategy to use for encoding `Date` values.
@@ -258,20 +261,16 @@ open class JSONEncoder {
                                              EncodingError.Context(codingPath: [], debugDescription: "Top-level \(T.self) did not encode any values."))
         }
 
-        if topLevel is NSNull {
-            throw EncodingError.invalidValue(value, 
-                                             EncodingError.Context(codingPath: [], debugDescription: "Top-level \(T.self) encoded as null JSON fragment."))
-        } else if topLevel is NSNumber {
-            throw EncodingError.invalidValue(value, 
-                                             EncodingError.Context(codingPath: [], debugDescription: "Top-level \(T.self) encoded as number JSON fragment."))
-        } else if topLevel is NSString {
-            throw EncodingError.invalidValue(value, 
-                                             EncodingError.Context(codingPath: [], debugDescription: "Top-level \(T.self) encoded as string JSON fragment."))
-        }
-
-        let writingOptions = JSONSerialization.WritingOptions(rawValue: self.outputFormatting.rawValue)
         do {
-           return try JSONSerialization.data(withJSONObject: topLevel, options: writingOptions)
+            // As on iOS 13 and later, a value that encodes as a bare string, number or null is accepted.
+            // NSJSONSerialization only writes one there, so it goes through a one-element array.
+            let isFragment = topLevel is NSNull || topLevel is NSNumber || topLevel is NSString
+            let formatting = outputFormatting.subtracting(.withoutEscapingSlashes)
+            var json = try JSONSerialization.data(
+                withJSONObject: isFragment ? [topLevel] : topLevel,
+                options: JSONSerialization.WritingOptions(rawValue: isFragment ? 0 : formatting.rawValue))
+            if isFragment { json = json.subdata(in: 1..<json.count - 1) }
+            return outputFormatting.contains(.withoutEscapingSlashes) ? _removingSlashEscapes(fromJSON: json) : json
         } catch {
             throw EncodingError.invalidValue(value, 
                                              EncodingError.Context(codingPath: [], debugDescription: "Unable to encode the given top-level value to JSON.", underlyingError: error))

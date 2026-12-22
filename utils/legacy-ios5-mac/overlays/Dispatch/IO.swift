@@ -95,7 +95,11 @@ extension DispatchIO {
 		queue: DispatchQueue,
 		cleanupHandler: @escaping (_ error: Int32) -> Void)
 	{
-		self.init(__type: type.rawValue, path: path, oflag: oflag, mode: mode, queue: queue, handler: cleanupHandler)
+		let io = dispatch_io_create_with_path(
+			dispatch_io_type_t(type.rawValue), path, oflag, mode, queue.__wrapped, cleanupHandler)
+		// The header does not say so in its type, but a path that is not absolute gives NULL.
+		guard unsafeBitCast(io, to: Int.self) != 0 else { return nil }
+		self.init(__raw: io)
 	}
 
 	public convenience init(

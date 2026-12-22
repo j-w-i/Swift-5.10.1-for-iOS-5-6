@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 import CDispatch
-import _SwiftDispatchOverlayShims
 
 public struct DispatchWorkItemFlags : OptionSet, RawRepresentable {
 	public let rawValue: UInt
@@ -19,61 +18,76 @@ public struct DispatchWorkItemFlags : OptionSet, RawRepresentable {
 
 	public static let barrier = DispatchWorkItemFlags(rawValue: 0x1)
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let detached = DispatchWorkItemFlags(rawValue: 0x2)
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let assignCurrentContext = DispatchWorkItemFlags(rawValue: 0x4)
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let noQoS = DispatchWorkItemFlags(rawValue: 0x8)
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let inheritQoS = DispatchWorkItemFlags(rawValue: 0x10)
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public static let enforceQoS = DispatchWorkItemFlags(rawValue: 0x20)
 }
 
-@available(macOS 10.10, iOS 8.0, *)
+@available(macOS 10.10, iOS 5.0, *)
 public class DispatchWorkItem {
 	internal var _block: _DispatchBlock
 
+	// Before iOS 8 only: the state behind `_block`, which is then an ordinary block that runs it.
+	internal let _legacy: _LegacyWorkItem?
+
+	// Before iOS 8 only: libdispatch cannot see the barrier flag in `_block`, so DispatchQueue has to
+	// submit it with the barrier functions.
+	internal let _needsBarrierSubmission: Bool
+
 	public init(qos: DispatchQoS = .unspecified, flags: DispatchWorkItemFlags = [], block: @escaping @convention(block) () -> ()) {
-#if os(Windows) && (arch(arm64) || arch(x86_64))
-		let flags = dispatch_block_flags_t(UInt32(flags.rawValue))
-#else
-		let flags: dispatch_block_flags_t = numericCast(flags.rawValue)
-#endif
-		_block =  dispatch_block_create_with_qos_class(flags,
-			qos.qosClass.rawValue.rawValue, Int32(qos.relativePriority), block)
+		if #available(iOS 8.0, *) {
+			_block = dispatch_block_create_with_qos_class(numericCast(flags.rawValue),
+				qos.qosClass._osClass.rawValue, Int32(qos.relativePriority), block)
+			_legacy = nil
+			_needsBarrierSubmission = false
+		} else {
+			let legacy = _LegacyWorkItem(block)
+			_block = { legacy.run() }
+			_legacy = legacy
+			_needsBarrierSubmission = flags.contains(.barrier)
+		}
 	}
 
-	// Used by DispatchQueue.synchronously<T> to provide a path through
-	// dispatch_block_t, as we know the lifetime of the block in question.
-	internal init(flags: DispatchWorkItemFlags = [], noescapeBlock: () -> ()) {
-#if os(Windows) && (arch(arm64) || arch(x86_64))
-		let flags = dispatch_block_flags_t(UInt32(flags.rawValue))
-#else
-		let flags: dispatch_block_flags_t = numericCast(flags.rawValue)
-#endif
-		_block = _swift_dispatch_block_create_noescape(flags, noescapeBlock)
+	// For DispatchQueue.sync(flags:execute:): a block without a QoS of its own, not even an unspecified one.
+	@available(iOS 8.0, *)
+	internal init(_flagsOnly flags: DispatchWorkItemFlags, _ block: @escaping _DispatchBlock) {
+		_block = dispatch_block_create(numericCast(flags.rawValue), block)
+		_legacy = nil
+		_needsBarrierSubmission = false
 	}
 
 	public func perform() {
 		_block()
 	}
 
+	private func _wait(until time: dispatch_time_t) -> Bool {
+		if #available(iOS 8.0, *) {
+			return dispatch_block_wait(_block, time) == 0
+		}
+		return dispatch_group_wait(_legacy!.group.__wrapped, time) == 0
+	}
+
 	public func wait() {
-		_ = dispatch_block_wait(_block, DispatchTime.distantFuture.rawValue)
+		_ = _wait(until: DispatchTime.distantFuture.rawValue)
 	}
 
 	public func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-		return dispatch_block_wait(_block, timeout.rawValue) == 0 ? .success : .timedOut
+		return _wait(until: timeout.rawValue) ? .success : .timedOut
 	}
 
 	public func wait(wallTimeout: DispatchWallTime) -> DispatchTimeoutResult {
-		return dispatch_block_wait(_block, wallTimeout.rawValue) == 0 ? .success : .timedOut
+		return _wait(until: wallTimeout.rawValue) ? .success : .timedOut
 	}
 
 	public func notify(
@@ -83,23 +97,37 @@ public class DispatchWorkItem {
 		execute: @escaping @convention(block) () -> ())
 	{
 		if qos != .unspecified || !flags.isEmpty {
-			let item = DispatchWorkItem(qos: qos, flags: flags, block: execute)
-			dispatch_block_notify(_block, queue.__wrapped, item._block)
+			notify(queue: queue, execute: DispatchWorkItem(qos: qos, flags: flags, block: execute))
 		} else {
-			dispatch_block_notify(_block, queue.__wrapped, execute)
+			_notify(queue: queue, execute)
 		}
 	}
 
 	public func notify(queue: DispatchQueue, execute: DispatchWorkItem) {
-		dispatch_block_notify(_block, queue.__wrapped, execute._block)
+		_notify(queue: queue, execute._block)
+	}
+
+	private func _notify(queue: DispatchQueue, _ block: @escaping _DispatchBlock) {
+		if #available(iOS 8.0, *) {
+			dispatch_block_notify(_block, queue.__wrapped, block)
+		} else {
+			CDispatch.dispatch_group_notify(_legacy!.group.__wrapped, queue.__wrapped, block)
+		}
 	}
 
 	public func cancel() {
-		dispatch_block_cancel(_block)
+		if #available(iOS 8.0, *) {
+			dispatch_block_cancel(_block)
+		} else {
+			_legacy!.cancel()
+		}
 	}
 
 	public var isCancelled: Bool {
-		return dispatch_block_testcancel(_block) != 0
+		if #available(iOS 8.0, *) {
+			return dispatch_block_testcancel(_block) != 0
+		}
+		return _legacy!.isCancelled
 	}
 }
 

@@ -27,7 +27,7 @@ extension DispatchSourceProtocol {
 		}
 	}
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func setEventHandler(handler: DispatchWorkItem) {
 		CDispatch.dispatch_source_set_event_handler((self as! DispatchSource).__wrapped, handler._block)
 	}
@@ -41,7 +41,7 @@ extension DispatchSourceProtocol {
 		}
 	}
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func setCancelHandler(handler: DispatchWorkItem) {
 		CDispatch.dispatch_source_set_cancel_handler((self as! DispatchSource).__wrapped, handler._block)
 	}
@@ -55,12 +55,12 @@ extension DispatchSourceProtocol {
 		}
 	}
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	public func setRegistrationHandler(handler: DispatchWorkItem) {
 		CDispatch.dispatch_source_set_registration_handler((self as! DispatchSource).__wrapped, handler._block)
 	}
 
-	@available(macOS 10.12, iOS 10.0, tvOS 10.0, watchOS 3.0, *)
+	@available(macOS 10.12, iOS 5.0, tvOS 10.0, watchOS 3.0, *)
 	public func activate() {
 		(self as! DispatchSource).activate()
 	}
@@ -95,7 +95,7 @@ extension DispatchSourceProtocol {
 }
 
 extension DispatchSource {
-#if HAVE_MACH
+#if canImport(Darwin)
 	public struct MachSendEvent : OptionSet, RawRepresentable {
 		public let rawValue: UInt
 		public init(rawValue: UInt) { self.rawValue = rawValue }
@@ -104,7 +104,7 @@ extension DispatchSource {
 	}
 #endif
 
-#if HAVE_MACH
+#if canImport(Darwin)
 	public struct MemoryPressureEvent : OptionSet, RawRepresentable {
 		public let rawValue: UInt
 		public init(rawValue: UInt) { self.rawValue = rawValue }
@@ -153,38 +153,39 @@ extension DispatchSource {
 			.delete, .write, .extend, .attrib, .link, .rename, .revoke]
 	}
 
-#if HAVE_MACH
+#if canImport(Darwin)
 	public class func makeMachSendSource(port: mach_port_t, eventMask: MachSendEvent, queue: DispatchQueue? = nil) -> DispatchSourceMachSend {
 		let source = dispatch_source_create(_swift_dispatch_source_type_MACH_SEND(), UInt(port), eventMask.rawValue, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceMachSend
+		return DispatchSource(created: source) as DispatchSourceMachSend
 	}
 #endif
 
-#if HAVE_MACH
+#if canImport(Darwin)
 	public class func makeMachReceiveSource(port: mach_port_t, queue: DispatchQueue? = nil) -> DispatchSourceMachReceive {
 		let source = dispatch_source_create(_swift_dispatch_source_type_MACH_RECV(), UInt(port), 0, queue?.__wrapped)
-		return DispatchSource(source) as DispatchSourceMachReceive
+		return DispatchSource(created: source) as DispatchSourceMachReceive
 	}
 #endif
 
-#if HAVE_MACH
+#if canImport(Darwin)
+	@available(macOS 10.9, iOS 8.0, *)
 	public class func makeMemoryPressureSource(eventMask: MemoryPressureEvent, queue: DispatchQueue? = nil) -> DispatchSourceMemoryPressure {
-		let source = dispatch_source_create(_swift_dispatch_source_type_MEMORYPRESSURE(), 0, eventMask.rawValue, queue.__wrapped)
-		return DispatchSourceMemoryPressure(source)
+		let source = dispatch_source_create(_swift_dispatch_source_type_MEMORYPRESSURE(), 0, eventMask.rawValue, queue?.__wrapped)
+		return DispatchSource(created: source) as DispatchSourceMemoryPressure
 	}
 #endif
 
 #if !os(Linux) && !os(Android) && !os(Windows)
 	public class func makeProcessSource(identifier: pid_t, eventMask: ProcessEvent, queue: DispatchQueue? = nil) -> DispatchSourceProcess {
 		let source = dispatch_source_create(_swift_dispatch_source_type_PROC(), UInt(identifier), eventMask.rawValue, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceProcess
+		return DispatchSource(created: source) as DispatchSourceProcess
 	}
 #endif
 
 #if os(Windows)
 	public class func makeReadSource(handle: HANDLE, queue: DispatchQueue? = nil) -> DispatchSourceRead {
 		let source = dispatch_source_create(_swift_dispatch_source_type_READ(), UInt(bitPattern: handle), 0, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceRead
+		return DispatchSource(created: source) as DispatchSourceRead
 	}
 #endif
 
@@ -196,45 +197,45 @@ extension DispatchSource {
 		let handle: UInt = UInt(fileDescriptor)
 #endif
 		let source = dispatch_source_create(_swift_dispatch_source_type_READ(), handle, 0, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceRead
+		return DispatchSource(created: source) as DispatchSourceRead
 	}
 
 	public class func makeSignalSource(signal: Int32, queue: DispatchQueue? = nil) -> DispatchSourceSignal {
 		let source = dispatch_source_create(_swift_dispatch_source_type_SIGNAL(), UInt(signal), 0, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceSignal
+		return DispatchSource(created: source) as DispatchSourceSignal
 	}
 
 	public class func makeTimerSource(flags: TimerFlags = [], queue: DispatchQueue? = nil) -> DispatchSourceTimer {
 		let source = dispatch_source_create(_swift_dispatch_source_type_TIMER(), 0, UInt(flags.rawValue), queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceTimer
+		return DispatchSource(created: source) as DispatchSourceTimer
 	}
 
 	public class func makeUserDataAddSource(queue: DispatchQueue? = nil) -> DispatchSourceUserDataAdd {
 		let source = dispatch_source_create(_swift_dispatch_source_type_DATA_ADD(), 0, 0, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceUserDataAdd
+		return DispatchSource(created: source) as DispatchSourceUserDataAdd
 	}
 
 	public class func makeUserDataOrSource(queue: DispatchQueue? = nil) -> DispatchSourceUserDataOr {
 		let source = dispatch_source_create(_swift_dispatch_source_type_DATA_OR(), 0, 0, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceUserDataOr
+		return DispatchSource(created: source) as DispatchSourceUserDataOr
 	}
     
 	public class func makeUserDataReplaceSource(queue: DispatchQueue? = nil) -> DispatchSourceUserDataReplace {
 		let source = dispatch_source_create(_swift_dispatch_source_type_DATA_REPLACE(), 0, 0, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceUserDataReplace
+		return DispatchSource(created: source) as DispatchSourceUserDataReplace
 	}
 
 #if !os(Linux) && !os(Android) && !os(Windows)
 	public class func makeFileSystemObjectSource(fileDescriptor: Int32, eventMask: FileSystemEvent, queue: DispatchQueue? = nil) -> DispatchSourceFileSystemObject {
 		let source = dispatch_source_create(_swift_dispatch_source_type_VNODE(), UInt(fileDescriptor), eventMask.rawValue, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceFileSystemObject
+		return DispatchSource(created: source) as DispatchSourceFileSystemObject
 	}
 #endif
 
 #if os(Windows)
 	public class func makeWriteSource(handle: HANDLE, queue: DispatchQueue? = nil) -> DispatchSourceWrite {
 		let source = dispatch_source_create(_swift_dispatch_source_type_WRITE(), UInt(bitPattern: handle), 0, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceWrite
+		return DispatchSource(created: source) as DispatchSourceWrite
 	}
 #endif
 
@@ -246,46 +247,41 @@ extension DispatchSource {
 		let handle: UInt = UInt(fileDescriptor)
 #endif
 		let source = dispatch_source_create(_swift_dispatch_source_type_WRITE(), handle, 0, queue?.__wrapped)
-		return DispatchSource(source: source) as DispatchSourceWrite
+		return DispatchSource(created: source) as DispatchSourceWrite
 	}
 }
 
-#if HAVE_MACH
+#if canImport(Darwin)
 extension DispatchSourceMachSend {
-	public var handle: mach_port_t {
-		return mach_port_t(dispatch_source_get_handle(self as! DispatchSource))
-	}
+	// `handle: mach_port_t` comes from the DispatchSourceMachReceive extension below, for the reason given
+	// at DispatchSourceProcess.
 
 	public var data: DispatchSource.MachSendEvent {
-		let data = dispatch_source_get_data(self as! DispatchSource)
-		return DispatchSource.MachSendEvent(rawValue: data)
+		return DispatchSource.MachSendEvent(rawValue: (self as! DispatchSource).data)
 	}
 
 	public var mask: DispatchSource.MachSendEvent {
-		let mask = dispatch_source_get_mask(self as! DispatchSource)
-		return DispatchSource.MachSendEvent(rawValue: mask)
+		return DispatchSource.MachSendEvent(rawValue: (self as! DispatchSource).mask)
 	}
 }
 #endif
 
-#if HAVE_MACH
+#if canImport(Darwin)
 extension DispatchSourceMachReceive {
 	public var handle: mach_port_t {
-		return mach_port_t(dispatch_source_get_handle(self as! DispatchSource))
+		return mach_port_t((self as! DispatchSource).handle as UInt)
 	}
 }
 #endif
 
-#if HAVE_MACH
+#if canImport(Darwin)
 extension DispatchSourceMemoryPressure {
 	public var data: DispatchSource.MemoryPressureEvent {
-		let data = dispatch_source_get_data(self as! DispatchSource)
-		return DispatchSource.MemoryPressureEvent(rawValue: data)
+		return DispatchSource.MemoryPressureEvent(rawValue: (self as! DispatchSource).data)
 	}
 
 	public var mask: DispatchSource.MemoryPressureEvent {
-		let mask = dispatch_source_get_mask(self as! DispatchSource)
-		return DispatchSource.MemoryPressureEvent(rawValue: mask)
+		return DispatchSource.MemoryPressureEvent(rawValue: (self as! DispatchSource).mask)
 	}
 }
 #endif

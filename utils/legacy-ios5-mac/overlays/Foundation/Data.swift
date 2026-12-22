@@ -33,6 +33,14 @@ import CoreFoundation
 import _SwiftFoundationOverlayShims
 import _SwiftCoreFoundationOverlayShims
 
+internal func __NSDataInvokeDeallocatorUnmap(_ mem: UnsafeMutableRawPointer, _ length: Int) {
+    munmap(mem, length)
+}
+
+internal func __NSDataInvokeDeallocatorFree(_ mem: UnsafeMutableRawPointer, _ length: Int) {
+    free(mem)
+}
+
 internal func __NSDataIsCompact(_ data: NSData) -> Bool {
 #if LEGACY_IOS5
     // `enumerateByteRangesUsingBlock:` is iOS 7+ and sending it raises "unrecognized selector". Before iOS 7
@@ -1852,8 +1860,14 @@ public struct Data : ReferenceConvertible, Equatable, Hashable, RandomAccessColl
     public enum Deallocator {
         /// Use a virtual memory deallocator.
 #if !DEPLOYMENT_RUNTIME_SWIFT
+        case virtualMemory
 #endif
         
+        /// Use `munmap`.
+        case unmap
+        
+        /// Use `free`.
+        case free
         
         /// Do nothing upon deallocation.
         case none
@@ -1864,13 +1878,24 @@ public struct Data : ReferenceConvertible, Equatable, Hashable, RandomAccessColl
         @usableFromInline internal var _deallocator : ((UnsafeMutableRawPointer, Int) -> Void) {
 #if DEPLOYMENT_RUNTIME_SWIFT
             switch self {
+            case .unmap:
+                return { __NSDataInvokeDeallocatorUnmap($0, $1) }
+            case .free:
+                return { __NSDataInvokeDeallocatorFree($0, $1) }
             case .none:
                 return { _, _ in }
             case .custom(let b):
                 return b
             }
 #else
+            // Upstream calls NSDataDeallocatorVM, ...Unmap and ...Free, which are iOS 7+ blocks.
             switch self {
+            case .virtualMemory:
+                return { vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: $0)), vm_size_t($1)) }
+            case .unmap:
+                return { __NSDataInvokeDeallocatorUnmap($0, $1) }
+            case .free:
+                return { __NSDataInvokeDeallocatorFree($0, $1) }
             case .none:
                 return { _, _ in }
             case .custom(let b):

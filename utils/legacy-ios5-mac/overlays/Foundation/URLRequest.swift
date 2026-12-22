@@ -112,17 +112,6 @@ public struct URLRequest : ReferenceConvertible, Equatable, Hashable {
     
     /// `true` if the receiver is allowed to use the built in cellular radios to
     /// satisfy the request, `false` otherwise.
-#if LEGACY_IOS5
-    // NSURLRequest.allowsCellularAccess is iOS 6+. Before iOS 6 the request could always use the cellular
-    // radio, so report that; assigning is accepted but cannot restrict anything on this OS.
-    // (The #if wraps the whole declaration: a leading #if inside a computed-property body is parsed as an
-    // implicit getter body, which turns `get`/`set` into identifiers.)
-    @available(macOS 10.8, iOS 6.0, *)
-    public var allowsCellularAccess: Bool {
-        get { return true }
-        set { _ = newValue }
-    }
-#else
     @available(macOS 10.8, iOS 6.0, *)
     public var allowsCellularAccess: Bool {
         get {
@@ -132,7 +121,30 @@ public struct URLRequest : ReferenceConvertible, Equatable, Hashable {
             _applyMutation { $0.allowsCellularAccess = newValue }
         }
     }
-#endif
+    
+    /// `true` if the receiver is allowed to use an interface marked as expensive to
+    /// satisfy the request, `false` otherwise.
+    @available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)
+    public var allowsExpensiveNetworkAccess: Bool {
+        get {
+            return _handle.map { $0.allowsExpensiveNetworkAccess }
+        }
+        set {
+            _applyMutation { $0.allowsExpensiveNetworkAccess = newValue }
+        }
+    }
+    
+    /// `true` if the receiver is allowed to use an interface marked as constrained to
+    /// satisfy the request, `false` otherwise.
+    @available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)
+    public var allowsConstrainedNetworkAccess: Bool {
+        get {
+            return _handle.map { $0.allowsConstrainedNetworkAccess }
+        }
+        set {
+            _applyMutation { $0.allowsConstrainedNetworkAccess = newValue }
+        }
+    }
     
     /// The HTTP request method of the receiver.
     public var httpMethod: String? {

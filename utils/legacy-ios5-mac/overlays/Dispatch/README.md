@@ -1,7 +1,7 @@
 # Dispatch overlay for iOS < 6 (legacy-ios5)
 
 Sources are Apple's `swift-corelibs-libdispatch` Swift overlay (`src/swift/`, commit
-68875cb3bacc1061716ed8c91a4e408fa015552e), **byte-for-byte unmodified**. `DispatchStubs.cc` is not
+68875cb3bacc1061716ed8c91a4e408fa015552e), with the deviations listed below. `DispatchStubs.cc` is not
 vendored (it only serves platforms without Objective-C interop).
 
 Why: before iOS 6, libdispatch objects are plain C pointers (`OS_OBJECT_HAVE_OBJC_SUPPORT=0`), so Apple's
@@ -36,3 +36,35 @@ The shared shim header `stdlib/public/SwiftShims/DispatchOverlayShims.h` include
   `dispatch_suspend`/`resume`/`activate`, `dispatch_set_target_queue`, `dispatch_group_create`/`enter`/
   `leave` and `dispatch_semaphore_create`; the overlay's own calls to those C functions are qualified
   `CDispatch.` so they never resolve to the stubs.
+
+The declarations follow Apple's own interface (`usr/lib/swift/Dispatch.swiftmodule/*.swiftinterface` in the
+SDK) where corelibs' differ or are missing:
+
+* `DispatchTimeInterval` is `Equatable`; `DispatchTimeoutResult` is `@frozen`; `QoSClass` has its public
+  `rawValue`; `setTarget(queue:)` takes `nil`; `DispatchIO(type:path:...)` fails for a relative path; the
+  source protocols are class-bound (`weak var timer: DispatchSourceTimer?`); the Mach port and memory pressure
+  sources, `asyncAndWait(execute:)` and `DispatchTime.distance(to:)`/`advanced(by:)` exist. `CDispatch` declares
+  `dispatch_async_and_wait`, which corelibs' headers of that commit lack.
+* `sync(flags:execute:)` with flags other than `.barrier` trapped ("closure argument passed as @noescape to
+  Objective-C has escaped"), as it does in the Swift 5.10.1 toolchain for Linux.
+* `global(qos:)` is the QoS class's own queue from iOS 8, and the queue of the nearest priority before.
+* `concurrentPerform` names a queue before iOS 7, where `dispatch_apply` does not take a null one.
+
+Available from iOS 5 instead of iOS 8 or 10, implemented here on the systems that lack them:
+
+* `DispatchWorkItem` and everything taking one (`LegacyWorkItem.swift`). The barrier flag is honoured by
+  `sync` and `async`, not by `asyncAfter`, `notify` or source handlers; QoS and the other flags have no meaning
+  before iOS 8. Mistakes that libdispatch traps on (waiting twice, for example) are not diagnosed.
+* `activate()` on sources: lifts the suspension that a source is created with, once.
+* `dispatchPrecondition(condition:)`: exact for the main queue; before iOS 10 any other condition is taken to
+  hold, since libdispatch cannot say otherwise.
+
+Not provided: the Combine `Scheduler` conformance, bridging of `DispatchData` to `__DispatchData`, and
+`NSObject` behaviour (`description`, `isEqual(_:)`) of the dispatch objects.
+
+## Tests (Linux)
+
+* `Tests/run-tests.sh SWIFTC OUT` runs the overlay's armv7 form with the toolchain's libdispatch, as iOS 5, 9
+  and 15 by simulating the version its `#available` checks see, and compares the results.
+* `Tests/check-interface.sh TOOLCHAIN_USR SDK OUT` compiles it for armv7 and arm64 and type checks
+  `InterfaceClient.swift`, which uses Apple's interface as an app would.

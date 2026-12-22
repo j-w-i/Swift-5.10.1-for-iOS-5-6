@@ -37,13 +37,13 @@ extension NSCoder {
     of cls: DecodedObjectType.Type, forKey key: String
   ) -> DecodedObjectType?
     where DecodedObjectType : NSCoding, DecodedObjectType : NSObject {
-#if LEGACY_IOS5
-    // decodeObjectOfClass:forKey: (NSSecureCoding) is iOS 6+. Decode the plain way and keep the type check.
-    return decodeObject(forKey: key) as? DecodedObjectType
-#else
+    // decodeObjectOfClass:forKey: (NSSecureCoding) is iOS 6+. Before it, decode the plain way and keep the type
+    // check; from it on, a coder that requires secure coding rejects the plain way.
+    guard #available(macOS 10.8, iOS 6.0, *) else {
+      return decodeObject(forKey: key) as? DecodedObjectType
+    }
     let result = __NSCoderDecodeObjectOfClassForKey(self, cls, key, nil)
     return result as? DecodedObjectType
-#endif
   }
 
   @available(*, unavailable, renamed: "decodeObject(of:forKey:)")
@@ -54,20 +54,19 @@ extension NSCoder {
 
   @nonobjc
   public func decodeObject(of classes: [AnyClass]?, forKey key: String) -> Any? {
-#if LEGACY_IOS5
-    // decodeObjectOfClasses:forKey: is iOS 6+; decode normally and enforce the allowed-class list in Swift.
-    guard let obj = decodeObject(forKey: key) else { return nil }
-    if let allowed = classes, !allowed.contains(where: { ($0 as? NSObject.Type).map { (obj as AnyObject).isKind(of: $0) } ?? false }) {
-      return nil
+    // decodeObjectOfClasses:forKey: is iOS 6+; before it, enforce the allowed-class list in Swift.
+    guard #available(macOS 10.8, iOS 6.0, *) else {
+      guard let obj = decodeObject(forKey: key) else { return nil }
+      if let allowed = classes, !allowed.contains(where: { ($0 as? NSObject.Type).map { (obj as AnyObject).isKind(of: $0) } ?? false }) {
+        return nil
+      }
+      return obj
     }
-    return obj
-#else
     var classesAsNSObjects: NSSet?
     if let theClasses = classes {
       classesAsNSObjects = NSSet(array: theClasses.map { $0 as AnyObject })
     }
     return __NSCoderDecodeObjectOfClassesForKey(self, classesAsNSObjects, key, nil).map { $0 as Any }
-#endif
   }
 
   @nonobjc

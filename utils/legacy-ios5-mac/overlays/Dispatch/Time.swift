@@ -24,7 +24,11 @@ public struct DispatchTime : Comparable {
 	private static let timebaseInfo: mach_timebase_info_data_t = {
 		var info = mach_timebase_info_data_t(numer: 1, denom: 1)
 		mach_timebase_info(&info)
-		return info
+		// Lowest terms: the results are the same, but a system that reports a 24 MHz clock as
+		// 1000000000/24000000 instead of 125/3 would overflow the products below within minutes of uptime.
+		var divisor = info.numer, remainder = info.denom
+		while remainder != 0 { (divisor, remainder) = (remainder, divisor % remainder) }
+		return mach_timebase_info_data_t(numer: info.numer / divisor, denom: info.denom / divisor)
 	}()
 #endif
  
@@ -168,7 +172,7 @@ private func toInt64Clamped(_ value: Double) -> Int64 {
 /// 	let t1 = DispatchTimeInterval.seconds(Int.max)
 ///		let t2 = DispatchTimeInterval.milliseconds(Int.max)
 ///		let result = t1 == t2   // true
-public enum DispatchTimeInterval {
+public enum DispatchTimeInterval : Equatable {
 	case seconds(Int)
 	case milliseconds(Int)
 	case microseconds(Int)
@@ -234,3 +238,24 @@ public func -(time: DispatchWallTime, seconds: Double) -> DispatchWallTime {
 	let t = CDispatch.dispatch_time(time.rawValue, toInt64Clamped(-seconds * Double(NSEC_PER_SEC)));
 	return DispatchWallTime(rawValue: t)
 }
+
+@available(macOS 10.15, iOS 13.0, tvOS 13.0, watchOS 6.0, *)
+extension DispatchTime {
+	public func distance(to other: DispatchTime) -> DispatchTimeInterval {
+		if self == other { return .nanoseconds(0) }
+		if other == .distantFuture { return .never }
+		// Clamped where the difference does not fit, as DispatchTimeInterval itself is.
+		let from = uptimeNanoseconds, to = other.uptimeNanoseconds
+		return to >= from
+			? .nanoseconds(Int(clamping: to - from))
+			: .nanoseconds(-Int(clamping: from - to))
+	}
+
+	public func advanced(by n: DispatchTimeInterval) -> DispatchTime {
+		return self + n
+	}
+}
+
+extension DispatchTime: Sendable {}
+extension DispatchWallTime: Sendable {}
+extension DispatchTimeInterval: Sendable {}

@@ -43,13 +43,13 @@ public class DispatchObject {
 		fatalError("should be overriden in subclass")
 	}
 
-	public func setTarget(queue:DispatchQueue) {
-		CDispatch.dispatch_set_target_queue(wrapped(), queue.__wrapped)
+	public func setTarget(queue: DispatchQueue?) {
+		CDispatch.dispatch_set_target_queue(wrapped(), queue?.__wrapped)
 	}
 
 	public func activate() {
-		// dispatch_activate is iOS 10+. Before that nothing can be created inactive
-		// (dispatch_queue_attr_make_initially_inactive is also iOS 10+), so activating is a no-op.
+		// dispatch_activate is iOS 10+. Before that only sources start inactive (DispatchSource overrides this);
+		// dispatch_queue_attr_make_initially_inactive is also iOS 10+, so for a queue this is a no-op.
 		if #available(macOS 10.12, iOS 10.0, tvOS 10.0, watchOS 3.0, *) {
 			CDispatch.dispatch_activate(wrapped())
 		}
@@ -215,12 +215,49 @@ public class DispatchSource : DispatchObject,
 		__wrapped = source
 	}
 
+	// A source just returned by dispatch_source_create, as opposed to one handed over by C or Objective-C.
+	internal convenience init(created source: dispatch_source_t) {
+		self.init(source: source)
+		_isInactive = true
+	}
+
 	deinit {
 		_legacyDispatchRelease(wrapped())
 	}
+
+	// Sources start inactive. Before iOS 10 libdispatch models that as one suspension and has no
+	// dispatch_activate, so the state is kept here: activate(), or a resume() that no suspend() accounts
+	// for, lifts that suspension once.
+	internal var _isInactive = false
+	private var _suspensionsWhileInactive = 0
+
+	public override func activate() {
+		if #available(iOS 10.0, *) {
+			super.activate()
+		} else if _isInactive {
+			_isInactive = false
+			CDispatch.dispatch_resume(wrapped())
+		}
+	}
+
+	public override func suspend() {
+		if _isInactive { _suspensionsWhileInactive += 1 }
+		super.suspend()
+	}
+
+	public override func resume() {
+		if _isInactive {
+			if _suspensionsWhileInactive > 0 {
+				_suspensionsWhileInactive -= 1
+			} else {
+				_isInactive = false
+			}
+		}
+		super.resume()
+	}
 }
 
-#if HAVE_MACH
+#if canImport(Darwin)
 extension DispatchSource : DispatchSourceMachSend,
 	DispatchSourceMachReceive, DispatchSourceMemoryPressure {
 }
@@ -253,20 +290,21 @@ internal class __DispatchData : DispatchObject {
 
 public typealias DispatchSourceHandler = @convention(block) () -> Void
 
-public protocol DispatchSourceProtocol {
+// Class-bound, as in stock Swift, where it is an Objective-C protocol: `weak var timer: DispatchSourceTimer?`.
+public protocol DispatchSourceProtocol : AnyObject {
 	func setEventHandler(qos: DispatchQoS, flags: DispatchWorkItemFlags, handler: DispatchSourceHandler?)
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	func setEventHandler(handler: DispatchWorkItem)
 
 	func setCancelHandler(qos: DispatchQoS, flags: DispatchWorkItemFlags, handler: DispatchSourceHandler?)
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	func setCancelHandler(handler: DispatchWorkItem)
 
 	func setRegistrationHandler(qos: DispatchQoS, flags: DispatchWorkItemFlags, handler: DispatchSourceHandler?)
 
-	@available(macOS 10.10, iOS 8.0, *)
+	@available(macOS 10.10, iOS 5.0, *)
 	func setRegistrationHandler(handler: DispatchWorkItem)
 
 	func cancel()
@@ -296,27 +334,27 @@ public protocol DispatchSourceUserDataReplace : DispatchSourceProtocol {
 	func replace(data: UInt)
 }
 
-#if HAVE_MACH
+#if canImport(Darwin)
 public protocol DispatchSourceMachSend : DispatchSourceProtocol {
-	public var handle: mach_port_t { get }
+	var handle: mach_port_t { get }
 
-	public var data: DispatchSource.MachSendEvent { get }
+	var data: DispatchSource.MachSendEvent { get }
 
-	public var mask: DispatchSource.MachSendEvent { get }
+	var mask: DispatchSource.MachSendEvent { get }
 }
 #endif
 
-#if HAVE_MACH
+#if canImport(Darwin)
 public protocol DispatchSourceMachReceive : DispatchSourceProtocol {
 	var handle: mach_port_t { get }
 }
 #endif
 
-#if HAVE_MACH
+#if canImport(Darwin)
 public protocol DispatchSourceMemoryPressure : DispatchSourceProtocol {
-	public var data: DispatchSource.MemoryPressureEvent { get }
+	var data: DispatchSource.MemoryPressureEvent { get }
 
-	public var mask: DispatchSource.MemoryPressureEvent { get }
+	var mask: DispatchSource.MemoryPressureEvent { get }
 }
 #endif
 
@@ -371,18 +409,6 @@ internal enum _OSQoSClass : UInt32  {
 	case QOS_CLASS_UTILITY = 0x11
 	case QOS_CLASS_BACKGROUND = 0x09
 	case QOS_CLASS_UNSPECIFIED = 0x00
-
-	internal init?(qosClass:dispatch_qos_class_t) {
-		switch qosClass {
-		case 0x21: self = .QOS_CLASS_USER_INTERACTIVE
-		case 0x19: self = .QOS_CLASS_USER_INITIATED
-		case 0x15: self = .QOS_CLASS_DEFAULT
-		case 0x11: self = .QOS_CLASS_UTILITY
-		case 0x09: self = .QOS_CLASS_BACKGROUND
-		case 0x00: self = .QOS_CLASS_UNSPECIFIED
-		default: return nil
-		}
-	}
 }
 
 // Legacy toolchain bridging entry points. With -enable-legacy-ios5-runtime the compiler imports the
@@ -553,6 +579,11 @@ public func _convertRawToDispatchIO(_ raw: dispatch_io_t) -> DispatchIO {
 	}
 }
 #endif
+
+// Stock Swift's dispatch objects can be shared between threads and actors.
+extension DispatchQueue: @unchecked Sendable {}
+extension DispatchGroup: @unchecked Sendable {}
+extension DispatchSemaphore: @unchecked Sendable {}
 
 // Stock Swift's dispatch objects are NSObjects: Equatable and Hashable by identity. With one wrapper
 // per handle, identity here is the handle's.

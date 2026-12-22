@@ -336,6 +336,15 @@ void
 dispatch_sync_f(dispatch_queue_t queue,
 		void *_Nullable context, dispatch_function_t work);
 
+// Legacy toolchain: iOS 12 API these headers predate, for DispatchQueue.asyncAndWait(execute:).
+#ifdef __BLOCKS__
+API_AVAILABLE(macos(10.14), ios(12.0), tvos(12.0), watchos(5.0))
+DISPATCH_EXPORT DISPATCH_NONNULL_ALL DISPATCH_NOTHROW
+void
+dispatch_async_and_wait(dispatch_queue_t queue,
+		DISPATCH_NOESCAPE dispatch_block_t block);
+#endif
+
 
 #if defined(__APPLE__) && \
 		(defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && \
