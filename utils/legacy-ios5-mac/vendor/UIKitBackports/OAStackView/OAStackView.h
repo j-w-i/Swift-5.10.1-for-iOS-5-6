@@ -55,7 +55,7 @@ typedef NS_ENUM(NSInteger, OAStackViewAlignment) {
    */
   OAStackViewAlignmentLeading,
   OAStackViewAlignmentTop = OAStackViewAlignmentLeading,
-  OAStackViewAlignmentFirstBaseline NS_ENUM_AVAILABLE_IOS(8_0), // Valid for horizontal axis only
+  OAStackViewAlignmentFirstBaseline, // Valid for horizontal axis only
 
   /* Center the items in a vertical stack horizontally
    or the items in a horizontal stack vertically
@@ -114,8 +114,9 @@ Default value is `UILayoutConstraintAxisHorizontal`.
 
 @property(nonatomic, getter=isLayoutMarginsRelativeArrangement) BOOL layoutMarginsRelativeArrangement;
 
-- (instancetype)initWithArrangedSubviews:(NSArray<__kindof UIView *> *)views NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithFrame:(CGRect)frame NS_DESIGNATED_INITIALIZER;
 - (instancetype)initWithCoder:(NSCoder *)coder NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithArrangedSubviews:(NSArray<__kindof UIView *> *)views;
 
 - (void)addArrangedSubview:(UIView *)view;
 - (void)removeArrangedSubview:(UIView *)view;

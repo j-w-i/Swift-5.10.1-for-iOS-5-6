@@ -7,11 +7,8 @@
 //
 
 #import "OAStackView.h"
-#import "OAStackView+Constraint.h"
-#import "OAStackView+Hiding.h"
-#import "OAStackView+Traversal.h"
-#import "OAStackViewAlignmentStrategy.h"
-#import "OAStackViewDistributionStrategy.h"
+#import "OAStackViewConstraintSet.h"
+#import "_OALayoutGuide.h"
 #import "OATransformLayer.h"
 #import <objc/runtime.h>
 #include <stdlib.h>
@@ -26,10 +23,13 @@
 - (void)uic_clearStackFittingCaches;
 @end
 
+static void *OAHiddenObservationContext = &OAHiddenObservationContext;
+
+static BOOL OAViewHasLayoutMargins(void) {
+  return [UIView instancesRespondToSelector:@selector(layoutMargins)];
+}
+
 @interface OAStackView ()
-@property(nonatomic, strong) NSMutableArray *mutableArrangedSubviews;
-@property(nonatomic) OAStackViewAlignmentStrategy *alignmentStrategy;
-@property(nonatomic) OAStackViewDistributionStrategy *distributionStrategy;
 @property(nonatomic) BOOL uic_directLayoutActive;
 @property(nonatomic) BOOL uic_directLayoutInProgress;
 @property(nonatomic) NSInteger uic_directEligibilityGeneration;
@@ -38,14 +38,18 @@
 - (CGFloat)uic_directStackNaturalWidth;
 - (CGSize)uic_directStackSizeForWidth:(CGFloat)width apply:(BOOL)apply;
 
-// Not implemented but needed for backward compatibility with UIStackView
+// Stored, archived and read back, but it does not change the layout.
 @property(nonatomic,getter=isBaselineRelativeArrangement) BOOL baselineRelativeArrangement;
-
-@property(nonatomic, getter=areNativeLayoutMarginsSupported, readonly) BOOL nativeLayoutMarginsSupported;
 
 @end
 
-@implementation OAStackView
+@implementation OAStackView {
+  NSMutableArray *_arranged;
+  OAStackViewConstraintSet *_constraintSet;
+  BOOL _constraintUpdatePending;
+  NSUInteger _proportionRefreshes;   // consecutive layout passes that changed a proportion
+  CGSize _proportionRefreshSize;
+}
 
 + (Class)layerClass {
   return [OATransformLayer class];
@@ -53,63 +57,69 @@
 
 #pragma mark - Initialization
 
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super initWithFrame:frame];
+  if (self) [self commonInit];
+  return self;
+}
+
+// Goes through -initWithFrame: like UIKit's convenience initializer, so a subclass that overrides only the designated
+// initializers is set up here too.
+- (instancetype)initWithArrangedSubviews:(NSArray<__kindof UIView *> *)views {
+  self = [self initWithFrame:CGRectZero];
+  if (self) [self adoptArrangedSubviews:views];
+  return self;
+}
+
 - (instancetype)initWithCoder:(NSCoder *)decoder {
   self = [super initWithCoder:decoder];
-
   if (self) {
-    [self commonInitWithInitalSubviews:@[]];
+    [self commonInit];
+    // The keys of a compiled nib. An absent key decodes as zero, which is each property's default.
+    _axis = [decoder decodeIntegerForKey:@"UIStackViewAxis"];
+    _distribution = [decoder decodeIntegerForKey:@"UIStackViewDistribution"];
+    _alignment = [decoder decodeIntegerForKey:@"UIStackViewAlignment"];
+    _spacing = [decoder decodeDoubleForKey:@"UIStackViewSpacing"];
+    _baselineRelativeArrangement = [decoder decodeBoolForKey:@"UIStackViewBaselineRelative"];
+    _layoutMarginsRelativeArrangement = [decoder decodeBoolForKey:@"UIStackViewLayoutMarginsRelative"];
 
-    if ([NSStringFromClass([self class]) isEqualToString:@"UIStackView"]) {
-      self.axis = [decoder decodeIntegerForKey:@"UIStackViewAxis"];
-      self.distribution = [decoder decodeIntegerForKey:@"UIStackViewDistribution"];
-      self.alignment = [decoder decodeIntegerForKey:@"UIStackViewAlignment"];
-      self.spacing = [decoder decodeDoubleForKey:@"UIStackViewSpacing"];
-      self.baselineRelativeArrangement = [decoder decodeBoolForKey:@"UIStackViewBaselineRelative"];
-      self.layoutMarginsRelativeArrangement = [decoder decodeBoolForKey:@"UIStackViewLayoutMarginsRelative"];
+    for (UIView *view in [self.subviews copy]) {
+      if ([view isKindOfClass:[_OALayoutGuide class]]) [view removeFromSuperview];   // archived gap views; recreated on demand
     }
-
-    [self layoutArrangedViews];
+    id arranged = [decoder decodeObjectForKey:@"UIStackViewArrangedSubviews"];
+    [self adoptArrangedSubviews:[arranged isKindOfClass:[NSArray class]] ? arranged : [self.subviews copy]];
   }
-
   return self;
 }
 
-- (instancetype)initWithArrangedSubviews:(NSArray<__kindof UIView *> *)views {
-  self = [super initWithFrame:CGRectZero];
-
-  if (self) {
-    [self commonInitWithInitalSubviews:views];
-    [self layoutArrangedViews];
-  }
-
-  return self;
+- (void)encodeWithCoder:(NSCoder *)coder {
+  [super encodeWithCoder:coder];
+  [coder encodeInteger:self.axis forKey:@"UIStackViewAxis"];
+  [coder encodeInteger:self.distribution forKey:@"UIStackViewDistribution"];
+  [coder encodeInteger:self.alignment forKey:@"UIStackViewAlignment"];
+  [coder encodeDouble:self.spacing forKey:@"UIStackViewSpacing"];
+  [coder encodeBool:self.baselineRelativeArrangement forKey:@"UIStackViewBaselineRelative"];
+  [coder encodeBool:self.layoutMarginsRelativeArrangement forKey:@"UIStackViewLayoutMarginsRelative"];
+  [coder encodeObject:self.arrangedSubviews forKey:@"UIStackViewArrangedSubviews"];
 }
 
-- (instancetype)initWithFrame:(CGRect)frame {
-  return [self initWithArrangedSubviews:@[]];
+- (void)commonInit {
+  _arranged = [NSMutableArray array];
+  _compatibilityLayoutMargins = UIEdgeInsetsMake(8, 8, 8, 8);
+  _constraintSet = [[OAStackViewConstraintSet alloc] initWithStackView:self];
 }
 
-- (void)commonInitWithInitalSubviews:(NSArray *)initialSubviews {
-  _nativeLayoutMarginsSupported = [UIView instancesRespondToSelector:@selector(layoutMargins)];
-
-  _mutableArrangedSubviews = [initialSubviews mutableCopy];
-  [self addViewsAsSubviews:initialSubviews];
-
-  _axis = UILayoutConstraintAxisHorizontal;
-  _alignment = OAStackViewAlignmentFill;
-  _distribution = OAStackViewDistributionFill;
-
-  _compatibilityLayoutMargins = UIEdgeInsetsMake(0, 8, 0, 8);
-  _layoutMarginsRelativeArrangement = NO;
-
-  self.alignmentStrategy = [OAStackViewAlignmentStrategy strategyWithStackView:self];
-  self.distributionStrategy = [OAStackViewDistributionStrategy strategyWithStackView:self];
+- (void)dealloc {
+  for (UIView *view in _arranged) [self stopObservingView:view];
+  // UIView's own dealloc takes the subviews out; there is nothing left to arrange by then.
+  _arranged = nil;
+  _constraintSet = nil;
 }
 
 #pragma mark - Properties
 
 - (NSArray *)arrangedSubviews {
-  return self.mutableArrangedSubviews.copy;
+  return [_arranged copy];
 }
 
 - (void)setBackgroundColor:(UIColor *)backgroundColor {
@@ -130,17 +140,7 @@
   _spacing = spacing;
   if (self.uic_directLayoutActive) { [self uic_invalidateDirectLayout]; return; }
 
-  for (NSLayoutConstraint *constraint in self.constraints) {
-    BOOL isWidthOrHeight =
-    (constraint.firstAttribute == NSLayoutAttributeWidth) ||
-    (constraint.firstAttribute == NSLayoutAttributeHeight);
-
-    if ([self.subviews containsObject:constraint.firstItem] &&
-        [self.subviews containsObject:constraint.secondItem] &&
-        !isWidthOrHeight) {
-      constraint.constant = spacing;
-    }
-  }
+  [self updateArrangedConstraints];
 }
 
 - (void)setAxis:(UILayoutConstraintAxis)axis {
@@ -159,49 +159,6 @@
 
   _alignment = alignment;
   [self layoutArrangedViews];
-}
-
-- (void)setAlignmentConstraints {
-  self.alignmentStrategy = [OAStackViewAlignmentStrategy strategyWithStackView:self];
-
-  [self.alignmentStrategy alignFirstView:self.subviews.firstObject];
-
-  [self iterateVisibleViews:^(UIView *view, UIView *previousView) {
-    [self.alignmentStrategy addConstraintsOnOtherAxis:view];
-    [self.alignmentStrategy alignView:view withPreviousView:previousView];
-  }];
-
-  [self.alignmentStrategy alignLastView:self.subviews.lastObject];
-}
-
-- (void)setAlignmentStrategy:(OAStackViewAlignmentStrategy *)alignmentStrategy {
-  if ([_alignmentStrategy isEqual:alignmentStrategy]) {
-    return;
-  }
-
-  [_alignmentStrategy removeAddedConstraints];
-  _alignmentStrategy = alignmentStrategy;
-}
-
-- (void)setDistributionStrategy:(OAStackViewDistributionStrategy *)distributionStrategy {
-  if ([_distributionStrategy isEqual:distributionStrategy]) {
-    return;
-  }
-
-  [_distributionStrategy removeAddedConstraints];
-  _distributionStrategy = distributionStrategy;
-}
-
-- (void)removeConstraint:(NSLayoutConstraint *)constraint {
-  [super removeConstraint:constraint];
-}
-
-- (void)removeConstraints:(NSArray<__kindof NSLayoutConstraint *> *)constraints {
-  [super removeConstraints:constraints];
-}
-
-- (void)updateConstraints {
-  [super updateConstraints];
 }
 
 // Like UIKit, a stack with nothing to show has a zero natural size; otherwise its size comes from its
@@ -231,8 +188,6 @@
 }
 
 - (BOOL)uic_hasExternalArrangedConstraints {
-  NSMutableArray *owned = [NSMutableArray arrayWithArray:self.alignmentStrategy.addedConstraints ?: @[]];
-  [owned addObjectsFromArray:self.distributionStrategy.addedConstraints ?: @[]];
   UIView *root = self;
   while (root.superview) root = root.superview;
   NSMutableArray *pending = [NSMutableArray arrayWithObject:root];
@@ -241,7 +196,10 @@
     [pending removeLastObject];
     [pending addObjectsFromArray:owner.subviews];
     for (NSLayoutConstraint *constraint in owner.constraints) {
-      if ([owned containsObject:constraint]) continue;
+      // What a stack generates describes its content, not an outside preference. For another stack only its size
+      // constraint could be mistaken for one; the rest need no lookup.
+      if ((owner == self || (!constraint.secondItem && [owner isKindOfClass:[OAStackView class]])) &&
+          [((OAStackView *)owner)->_constraintSet containsConstraint:constraint]) continue;
       UIView *a = [constraint.firstItem isKindOfClass:[UIView class]] ? constraint.firstItem : nil;
       UIView *b = [constraint.secondItem isKindOfClass:[UIView class]] ? constraint.secondItem : nil;
       UIView *aa = a ? [self uic_arrangedOwnerOfView:a] : nil;
@@ -381,6 +339,8 @@
 }
 
 - (void)layoutSubviews {
+  if (_constraintUpdatePending && !self.uic_directLayoutActive) [self updateArrangedConstraints];
+  if (_distribution == OAStackViewDistributionFillProportionally) [self refreshProportions];
   [super layoutSubviews];
   // Eligibility walks every constraint in the window, so it is re-derived only when the constraint system changed since
   // the last check (any add/remove/constant/priority change anywhere bumps the mutation generation). A layout pass that
@@ -400,6 +360,17 @@
   self.uic_directLayoutInProgress = NO;
 }
 
+/// Proportions follow the arranged views' current intrinsic sizes. A wrapping label's intrinsic size depends on the
+/// width it was given, so each refresh can cause another one: stop after a few until the content or size changes.
+- (void)refreshProportions {
+  if (!CGSizeEqualToSize(_proportionRefreshSize, self.bounds.size)) {
+    _proportionRefreshSize = self.bounds.size;
+    _proportionRefreshes = 0;
+  }
+  if (_proportionRefreshes >= 3) return;
+  _proportionRefreshes = [_constraintSet refreshProportionsOfViews:[self visibleArrangedViews]] ? _proportionRefreshes + 1 : 0;
+}
+
 - (void)setAlignmentValue:(NSInteger)alignmentValue {
   _alignmentValue = alignmentValue;
   self.alignment = alignmentValue;
@@ -412,33 +383,21 @@
   [self layoutArrangedViews];
 }
 
-- (void)setDistributionConstraints {
-  self.distributionStrategy = [OAStackViewDistributionStrategy strategyWithStackView:self];
-
-  [self iterateVisibleViews:^(UIView *view, UIView *previousView) {
-    [self.distributionStrategy alignView:view afterView:previousView];
-  }];
-
-  [self.distributionStrategy alignView:nil afterView:[self lastVisibleItem]];
-}
-
 - (void)setDistributionValue:(NSInteger)distributionValue {
   _distributionValue = distributionValue;
   self.distribution = distributionValue;
 }
 
+// UIView has margins from iOS 8, and below that once the toolchain's additions are installed. The fallback serves
+// OAStackView on its own.
 @synthesize layoutMargins = _compatibilityLayoutMargins;
 
 - (UIEdgeInsets)layoutMargins {
-  if (self.nativeLayoutMarginsSupported) {
-    return super.layoutMargins;
-  }
-
-  return _compatibilityLayoutMargins;
+  return OAViewHasLayoutMargins() ? super.layoutMargins : _compatibilityLayoutMargins;
 }
 
 - (void)setLayoutMargins:(UIEdgeInsets)layoutMargins {
-  if (self.nativeLayoutMarginsSupported) {
+  if (OAViewHasLayoutMargins()) {
     [super setLayoutMargins:layoutMargins];
   } else {
     _compatibilityLayoutMargins = layoutMargins;
@@ -451,7 +410,7 @@
   [self layoutArrangedViews];
 }
 
-#pragma mark - Overriden methods
+#pragma mark - Overridden methods
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
   [self layoutArrangedViews];
@@ -462,167 +421,149 @@
   [self layoutArrangedViews];
 }
 
+// The view whose baseline stands for the stack's: the tallest one in a row, the last one in a column.
+- (UIView *)viewForBaselineLayout {
+  return [self arrangedViewForBaselineAtStart:NO];
+}
+
+- (UIView *)viewForFirstBaselineLayout {
+  return [self arrangedViewForBaselineAtStart:YES];
+}
+
+- (UIView *)viewForLastBaselineLayout {
+  return [self arrangedViewForBaselineAtStart:NO];
+}
+
+- (UIView *)arrangedViewForBaselineAtStart:(BOOL)first {
+  NSArray *views = [self visibleArrangedViews];
+  if (!views.count) return self;
+  UIView *result = first ? views.firstObject : views.lastObject;
+  if (self.axis == UILayoutConstraintAxisHorizontal) {
+    CGFloat tallest = -1;
+    for (UIView *view in views) {
+      CGFloat height = MAX(view.intrinsicContentSize.height, CGRectGetHeight(view.bounds));
+      if (height > tallest) { tallest = height; result = view; }
+    }
+  }
+  return [result isKindOfClass:[OAStackView class]] ? [(OAStackView *)result arrangedViewForBaselineAtStart:first] : result;
+}
+
 #pragma mark - Adding and removing
 
 - (void)addArrangedSubview:(UIView *)view {
-  [self insertArrangedSubview:view atIndex:self.subviews.count];
-}
-
-- (void)removeArrangedSubview:(UIView *)view {
-  if (self.uic_directLayoutActive) {
-    [self.mutableArrangedSubviews removeObject:view];
-    [self uic_invalidateDirectLayout];
-    return;
-  }
-
-  if (self.subviews.count == 1) {
-    [self.mutableArrangedSubviews removeObject:view];
-    [view removeFromSuperview];
-    [self invalidateIntrinsicContentSize];
-    return;
-  }
-
-  [self removeViewFromArrangedViews:view permanently:YES];
-  [self invalidateIntrinsicContentSize];
+  [self insertArrangedSubview:view atIndex:_arranged.count];
 }
 
 - (void)insertArrangedSubview:(UIView *)view atIndex:(NSUInteger)stackIndex {
-  [self insertArrangedSubview:view atIndex:stackIndex newItem:YES];
+  if (stackIndex > _arranged.count) {
+    [NSException raise:NSInternalInconsistencyException
+                format:@"index out of bounds for arranged subview: index = %lu expected to be less than or equal to %lu",
+                       (unsigned long)stackIndex, (unsigned long)_arranged.count];
+  }
+  [self placeArrangedSubview:view atIndex:stackIndex];
+  [self arrangedContentDidChange:YES];
 }
 
-- (void)insertArrangedSubview:(UIView *)view atIndex:(NSUInteger)stackIndex newItem:(BOOL)newItem {
-  if (self.uic_directLayoutActive) {
-    view.translatesAutoresizingMaskIntoConstraints = NO;
-    if (newItem) {
-      NSUInteger index = MIN(stackIndex, self.mutableArrangedSubviews.count);
-      [self.mutableArrangedSubviews insertObject:view atIndex:index];
-      [self insertSubview:view atIndex:MIN(index, self.subviews.count)];
-    }
-    [self uic_invalidateDirectLayout];
+/// Subview order (what is drawn on top) and arranged order are independent: a new view goes to the end of the
+/// subviews, one that is already a subview keeps its place there.
+- (void)placeArrangedSubview:(UIView *)view atIndex:(NSUInteger)stackIndex {
+  view.translatesAutoresizingMaskIntoConstraints = NO;
+  NSUInteger current = [_arranged indexOfObjectIdenticalTo:view];
+  if (current != NSNotFound) {
+    [_arranged removeObjectAtIndex:current];
+  } else {
+    if (view.superview != self) [self addSubview:view];
+    [view addObserver:self forKeyPath:@"hidden" options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld
+              context:OAHiddenObservationContext];
+  }
+  [_arranged insertObject:view atIndex:MIN(stackIndex, _arranged.count)];
+}
+
+- (void)adoptArrangedSubviews:(NSArray *)views {
+  for (UIView *view in views) [self placeArrangedSubview:view atIndex:_arranged.count];
+  [self layoutArrangedViews];
+}
+
+- (void)removeArrangedSubview:(UIView *)view {
+  [self forgetArrangedSubview:view mayChangeSubviews:YES];
+}
+
+- (void)forgetArrangedSubview:(UIView *)view mayChangeSubviews:(BOOL)mayChangeSubviews {
+  if (!_arranged) return;
+  NSUInteger index = [_arranged indexOfObjectIdenticalTo:view];
+  if (index == NSNotFound) return;
+  [self stopObservingView:view];
+  [_arranged removeObjectAtIndex:index];
+  [self arrangedContentDidChange:mayChangeSubviews];
+}
+
+- (void)willRemoveSubview:(UIView *)subview {
+  [super willRemoveSubview:subview];
+  if ([_constraintSet forgetGapView:subview]) {
+    // The app is clearing `subviews`; adding a replacement in the middle of that is not safe.
+    _constraintUpdatePending = YES;
+    [self setNeedsLayout];
+  }
+  [self forgetArrangedSubview:subview mayChangeSubviews:NO];
+}
+
+#pragma mark - Hidden views
+
+- (void)stopObservingView:(UIView *)view {
+  [view removeObserver:self forKeyPath:@"hidden" context:OAHiddenObservationContext];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+  if (context != OAHiddenObservationContext) {
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
     return;
   }
+  BOOL isHidden = [[change objectForKey:NSKeyValueChangeNewKey] boolValue];
+  BOOL wasHidden = [[change objectForKey:NSKeyValueChangeOldKey] boolValue];
+  if (isHidden != wasHidden) [self arrangedContentDidChange:YES];
+}
 
-  id previousView, nextView;
-  view.translatesAutoresizingMaskIntoConstraints = NO;
-  BOOL isAppending = stackIndex == self.subviews.count;
+- (NSArray *)visibleArrangedViews {
+  NSMutableArray *visible = [NSMutableArray arrayWithCapacity:_arranged.count];
+  for (UIView *view in _arranged) if (!view.hidden) [visible addObject:view];
+  return visible;
+}
 
-  if (isAppending) {
-    //Appending a new item
+#pragma mark - Arranging
 
-    previousView = [self lastVisibleItem];
-    nextView = nil;
-
-    NSArray<__kindof NSLayoutConstraint *> *constraints = [self lastConstraintAffectingView:self andView:previousView inAxis:self.axis];
-    if (constraints) {
-      [self removeConstraints:constraints];
-    }
-
-    if (newItem) {
-      [self.mutableArrangedSubviews addObject:view];
-      [self addSubview:view];
-    }
-
-  } else {
-    //Item insertion
-
-    previousView = [self visibleViewBeforeIndex:stackIndex];
-    nextView = [self visibleViewAfterIndex:newItem ? stackIndex - 1: stackIndex];
-
-    NSArray<__kindof NSLayoutConstraint *> *constraints;
-    BOOL isLastVisibleItem = [self isViewLastItem:previousView excludingItem:view];
-    BOOL isFirstVisibleView = previousView == nil;
-    BOOL isOnlyItem = previousView == nil && nextView == nil;
-
-    if (isLastVisibleItem) {
-      constraints = @[[self lastViewConstraint]];
-    } else if(isOnlyItem) {
-      constraints = [self constraintsBetweenView:previousView ?: self andView:nextView ?: self inAxis:self.axis];
-    } else if(isFirstVisibleView) {
-      constraints = @[[self firstViewConstraint]];
-    } else {
-      constraints = [self constraintsBetweenView:previousView ?: self andView:nextView ?: self inAxis:self.axis];
-    }
-
-    [self removeConstraints:constraints];
-
-    if (newItem) {
-      [self.mutableArrangedSubviews insertObject:view atIndex:stackIndex];
-      [self insertSubview:view atIndex:stackIndex];
-    }
-  }
-
-  [self.distributionStrategy alignView:view afterView:previousView];
-  [self.alignmentStrategy alignView:view withPreviousView:previousView];
-  [self.alignmentStrategy addConstraintsOnOtherAxis:view];
-  [self.distributionStrategy alignView:nextView afterView:view];
-  [self.alignmentStrategy alignView:nextView withPreviousView:view];
+- (void)arrangedContentDidChange:(BOOL)mayChangeSubviews {
+  if (self.uic_directLayoutActive) { [self uic_invalidateDirectLayout]; return; }
+  [self updateArrangedConstraintsChangingSubviews:mayChangeSubviews];
   // intrinsicContentSize depends on whether any arranged view is visible (zero when empty). UIKit 6+ caches
   // content-size constraints from the last answer, so a stack that was empty keeps width/height pinned to 0
   // (at the stack's hugging/compression priorities) until told the answer changed. UIStackView does this itself.
   [self invalidateIntrinsicContentSize];
 }
 
-- (void)removeViewFromArrangedViews:(UIView*)view permanently:(BOOL)permanently {
-  NSInteger index = [self.subviews indexOfObject:view];
-  if (index == NSNotFound) { return; }
-
-  id previousView = [self visibleViewBeforeView:view];
-  id nextView = [self visibleViewAfterView:view];
-
-  if (permanently) {
-    [self.mutableArrangedSubviews removeObject:view];
-    [view removeFromSuperview];
-  } else {
-    NSArray <__kindof NSLayoutConstraint *> *constraint = [self constraintsAffectingView:view];
-    [self removeConstraints:constraint];
-  }
-
-  if (nextView) {
-    [self.distributionStrategy alignView:nextView afterView:previousView];
-  } else if(previousView) {
-    [self.distributionStrategy alignView:nil afterView:[self lastVisibleItem]];
-  }
+- (void)updateArrangedConstraints {
+  [self updateArrangedConstraintsChangingSubviews:YES];
 }
 
-#pragma mark - Hide and Unhide
-
-- (void)hideView:(UIView*)view {
-  if (self.uic_directLayoutActive) { [self uic_invalidateDirectLayout]; return; }
-  [self removeViewFromArrangedViews:view permanently:NO];
+- (void)updateArrangedConstraintsChangingSubviews:(BOOL)mayChangeSubviews {
+  if (!_constraintSet) return;   // a setter called from UIView's initializer
+  _proportionRefreshes = 0;
+  BOOL complete = [_constraintSet updateWithVisibleViews:[self visibleArrangedViews] mayChangeSubviews:mayChangeSubviews];
+  _constraintUpdatePending = !complete;
+  if (!complete) [self setNeedsLayout];
 }
 
-- (void)unHideView:(UIView*)view {
-  NSInteger index = [self.subviews indexOfObject:view];
-  [self insertArrangedSubview:view atIndex:index newItem:NO];
-}
-
-#pragma mark - Align View
-
+/// For changes that can also move the stack between the direct layout and the constraint implementation.
 - (void)layoutArrangedViews {
+  if (!_constraintSet) return;
   BOOL direct = [self uic_directLayoutEligible];
   self.uic_directEligibilityGeneration = [self uic_constraintGeneration];
   self.uic_directEligibilitySize = self.bounds.size;
+  self.uic_directLayoutActive = direct;
   if (direct) {
-    [self.alignmentStrategy removeAddedConstraints];
-    [self.distributionStrategy removeAddedConstraints];
-    self.uic_directLayoutActive = YES;
+    [_constraintSet removeAllConstraints];
     [self uic_invalidateDirectLayout];
-    return;
-  }
-  self.uic_directLayoutActive = NO;
-  NSMutableArray *constraints = [NSMutableArray array];
-  [constraints addObjectsFromArray:self.alignmentStrategy.addedConstraints];
-  [constraints addObjectsFromArray:self.distributionStrategy.addedConstraints];
-  [self removeConstraints:constraints];
-
-  [self setAlignmentConstraints];
-  [self setDistributionConstraints];
-}
-
-- (void)addViewsAsSubviews:(NSArray*)views {
-  for (UIView *view in views) {
-    view.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:view];
+  } else {
+    [self updateArrangedConstraints];
   }
 }
 
